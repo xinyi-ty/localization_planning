@@ -21,6 +21,7 @@ from .public_test_analysis import (
     call_evidence, is_test, reference_identity, required_units, test_label, unit_evidence, unit_identity,
 )
 from .public_test_plan import finalize_batches
+from .source_extract import python_test_review_sources
 
 if TYPE_CHECKING:
     from .api import Localization
@@ -340,6 +341,8 @@ def map_tests(
         service._embedding_model = JinaEmbeddings(settings['model_path'], settings=settings)
     encoder = service._embedding_model
     test_documents = encoder.encode([record['source'] for record in originals], query=False)
+    if service.source == 'Python':
+        records.update(python_test_review_sources(root, service.graph, originals))
     queries = [test_context(analysis, cases[identity], service.graph) for identity in identities]
     encoded_queries = encoder.encode(queries, query=True)
     query_indices = {identity: index for index, identity in enumerate(identities)}

@@ -75,6 +75,41 @@ def _owner_lines(source: str, first: int, last: int, language: str) -> set[int]:
     return selected
 
 
+def _python_class_context(source: str, file: str, owners: set[int]) -> tuple[set[int], set[int]]:
+    """查找上游确认的测试类及其外层类声明，并定位由 pytest 隐式调用的类内钩子。"""
+    headers, hooks = set(), set()
+    scopes = [(symtable.symtable(source, file, 'exec'), ())]
+    classes = {}
+    decorator_start = None
+    for tokens in python_statements(source):
+        line = tokens[0].start[0]
+        if tokens[0].string == '@':
+            if decorator_start is None:
+                decorator_start = line
+            continue
+        if tokens[0].string == 'class':
+            classes[line] = (decorator_start or line, tokens[-1].end[0])
+        decorator_start = None
+    while scopes:
+        parent, enclosing = scopes.pop()
+        for child in parent.get_children():
+            if child.get_type() != 'class':
+                continue
+            line = child.get_lineno()
+            chain = (*enclosing, line)
+            scopes.append((child, chain))
+            first, _ = classes[line]
+            if not any(first <= owner <= line for owner in owners):
+                continue
+            for declaration in chain:
+                begin, end = classes[declaration]
+                headers.update(range(begin, end + 1))
+            hooks.update(method.get_lineno() for method in child.get_children()
+                         if method.get_type() == 'function' and method.get_name() in
+                         {'setup_method', 'teardown_method', 'setup_class', 'teardown_class'})
+    return headers, hooks
+
+
 def prepare_round(
     batches: dict[int, list[dict]], batch_no: int, previous_files: dict[str, str],
     analysis: dict, graph: CodeGraph,
@@ -83,17 +118,28 @@ def prepare_round(
     cases = [ref for index, refs in batches.items() if index <= batch_no for ref in refs]
     paths = [name for name, record in analysis['files'].items() if 'source' in record]
     files = prompt_files(analysis, paths)
-    needed = required_units(analysis, cases, graph)
+    owner_ranges = defaultdict(set)
+    for row in analysis['cases']:
+        if row['case'] in cases and row.get('owner_range'):
+            owner_ranges[row['case']['filePath']].add(tuple(row['owner_range']))
+    fixed = defaultdict(set)
+    hooks = set()
+    for file, ranges in sorted(owner_ranges.items()):
+        source = analysis['files'][file]['source']
+        if analysis['language'] == 'Python':
+            headers, hook_lines = _python_class_context(source, file, {first for first, _ in ranges})
+            fixed[file].update(headers)
+            hooks.update(unit_identity(unit) for unit in analysis['units']
+                         if unit['filePath'] == file and unit['node']['startLine'] in hook_lines)
+        else:
+            for first, last in sorted(ranges):
+                fixed[file].update(_owner_lines(source, first, last, analysis['language']))
+    needed = required_units(analysis, cases, graph, extra_units=hooks)
     if any(row['case'] not in cases and unit_identity(row['unit']) in needed for row in analysis['cases']):
         raise ValueError('本轮累计测试调用后批用例，当前分批无法组装')
     required = [unit_reference(unit) for unit in analysis['units'] if unit_identity(unit) in needed]
-    fixed = defaultdict(set)
     for unit in required:
         fixed[unit['filePath']].update(range(unit['startLine'], unit['endLine'] + 1))
-    owners = {(row['case']['filePath'], *row['owner_range']) for row in analysis['cases']
-              if row['case'] in cases and row.get('owner_range')}
-    for file, first, last in sorted(owners):
-        fixed[file].update(_owner_lines(analysis['files'][file]['source'], first, last, analysis['language']))
     for row in analysis['cases']:
         unit = row['unit']
         if row['case'] not in cases and fixed.get(unit['filePath'], set()).intersection(
@@ -159,7 +205,19 @@ def render_ranges(
             if first not in fixed_lines.get(name, ()):
                 chunks[first] = _import_line(lines[first - 1], parts, set(bindings))
         if analysis['language'] == 'Python':
-            _restore_python_imports(originals[name], chunks, name)
+            try:
+                _restore_python_imports(originals[name], chunks, name)
+            except IndentationError as exc:
+                if exc.lineno and 1 <= exc.lineno <= len(chunks):
+                    original_line = sorted(chunks)[exc.lineno - 1]
+                    for row in analysis.get('cases', ()):
+                        unit = row['unit']
+                        if (unit['filePath'] == name and unit['startLine'] <= original_line <= unit['endLine']
+                                and row.get('owner_range')):
+                            exc.add_note(f"{name}:{original_line} 用例 {row['case']['name']} 的所属类 "
+                                         f"{row['container']} 声明在原文第 {row['owner_range'][0]} 行")
+                            break
+                raise
         files[name] = ''.join(chunks[n] for n in sorted(chunks))
     return files
 
@@ -299,7 +357,7 @@ def _assemble_round(stage: dict, analysis: dict, graph: CodeGraph, number: int) 
                 raise
             check_snapshot(analysis['snapshot'])
             logger.warning('第%s轮原文范围组装未通过校验，交给模型修正一次：%s。原回复：%r', number, exc, response)
-            payload['validation_error'] = str(exc)
+            payload['validation_error'] = '\n'.join([str(exc), *getattr(exc, '__notes__', ())])
         else:
             break
     return files

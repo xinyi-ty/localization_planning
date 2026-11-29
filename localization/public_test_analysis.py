@@ -110,7 +110,7 @@ def _collect_test_nodes(directories, root, files, language, graph):
                 if container:
                     parent = graph.content(directory, node=container)['node']
                     scope = parent.get('qualifiedName', container['name'])
-                    if language in {'Java', 'C#'} and parent['filePath'] == node['filePath']:
+                    if language in {'Python', 'Java', 'C#'} and parent['filePath'] == node['filePath']:
                         owner_range = (parent['startLine'], parent['endLine'])
                 rows.append({'case': ref, 'unit': unit_reference(unit), 'container': scope,
                              'owner_range': owner_range, 'testIdentity': node.get('testIdentity')})
@@ -214,11 +214,15 @@ def unit_evidence(analysis, selected):
     return [row for unit in sorted(selected) for row in analysis['call_evidence'].get(unit, ())]
 
 
-def required_units(analysis: dict, cases: list[dict], graph: CodeGraph) -> set[tuple[str, int, int]]:
+def required_units(
+    analysis: dict, cases: list[dict], graph: CodeGraph, *, extra_units: set[tuple[str, int, int]] | None = None,
+) -> set[tuple[str, int, int]]:
     """按需查询公测调用图，收集可达的必要代码单元。"""
     if 'calls' not in analysis:
         analysis['calls'], analysis['call_evidence'] = _test_calls(analysis, graph)
     selected = {unit_identity(row['unit']) for row in analysis['cases'] if row['case'] in cases}
+    if extra_units:
+        selected.update(extra_units)
     pending = list(selected)
     while pending:
         for target in analysis['calls'].get(pending.pop(), ()):

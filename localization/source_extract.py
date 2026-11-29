@@ -69,6 +69,29 @@ def analyze_source(root: Path, language: str, graph: CodeGraph) -> dict:
     return {'root': str(root), 'language': language, 'functions': functions, 'snapshot': snapshot}
 
 
+def python_test_review_sources(
+    root: Path, graph: CodeGraph, tests: list[dict],
+) -> dict[IndexIdentity, dict]:
+    """为原测试核验补齐 Python 装饰器，沿用原索引定位键。"""
+    lookup = _SourceLookup(root, graph, {})
+    decorated = {}
+    for record in tests:
+        key, source = record['key'], record['source']
+        declaration = source.lstrip()
+        if declaration.startswith('@'):
+            continue
+        file, start = key['filePath'], key['startLine']
+        first = _python_declaration_start(lookup.statements(file), start)
+        if first == start:
+            continue
+        lines = lookup.source(file).splitlines(keepends=True)
+        prefix = ''.join(lines[first - 1:start - 1])
+        header = lines[start - 1]
+        indent = header[:len(header) - len(header.lstrip())]
+        decorated[index_identity(key)] = {**record, 'source': prefix + indent + declaration}
+    return decorated
+
+
 def extract_source(service: "Localization", project: dict, functions: list[dict]) -> dict:
     """按函数 key 定位入口单元，并汇总源码范围和外部导入依赖。"""
     inventory = service._source_analysis(project)

@@ -51,15 +51,15 @@ Inputs
 
 Decision procedure
 1. Trace the target test from setup through calls to assertions. Identify the operations whose results, state changes, or exceptions the test verifies. Use setup and helper calls to explain how the test reaches those outcomes.
-2. Compare each source test's actual calls, inputs, and assertions with those verified behaviors. Accept different names, frameworks, and concrete values when the operation and asserted condition agree. Distinguish cases that share an API but verify different outcomes, such as successful lookup and lookup of a missing item.
+2. Compare each source test's actual calls, inputs, and assertions with those verified behaviors. Accept different names, frameworks, and concrete values when the operation and asserted condition agree. Distinguish cases that share an API but verify different outcomes.
 3. Use business_entries to confirm that a behaviorally relevant test contributes a source business function. A shared entry name, similar setup, or a mock expectation alone is insufficient. A candidate with an empty business_entries list contributes no source function at this stage.
 4. Choose the strongest supported candidate for each verified behavior. Select multiple candidates when they cover distinct parts of a combined test. Skip duplicate coverage and leave ambiguous or unsupported behaviors unassigned. Keep any independently confirmed matches.
 
-Example
-If the target test asserts both successful insertion and retrieval of the inserted value, and candidate 1 verifies insertion, candidate 2 verifies retrieval of a present value, and candidate 3 verifies a missing-value error, return [1,2] when the first two candidates reach the relevant business entries.
-
 Output
-Return only a JSON array of distinct supplied candidate numbers, such as [2] or [1,3]. Return [] when no candidate qualifies. Omit explanations, Markdown fences, and additional fields."""
+Return exactly one bare JSON array containing all and only the qualifying candidate numbers. Use the supplied integer candidate numbers exactly once each. Return [] only when no candidate qualifies.
+Valid output examples: [2] for one match, [1, 3] for two matches, and [] for no match.
+Invalid outputs: None, [None], null, and [null]. Quoted numbers, duplicate numbers, and numbers absent from the supplied candidates are also invalid.
+Before sending, verify that the entire reply is a JSON array of distinct supplied integers. Omit Markdown fences, explanations, and any extra text. If asked to correct a format error, return the complete array from your candidate decision in the required format."""
 
 
 MAPPING_REVIEW_PROMPT = """Identify the source-language business functions whose behavior is directly exercised and verified by the designated target-language public test.
@@ -72,11 +72,14 @@ Input
 Decision procedure
 1. Trace the targeted operations and assertions. Follow relevant fixtures, helpers, and parameter data to connect test inputs to verified outcomes, including return values, state changes, and exceptions.
 2. For each targeted operation, compare the candidate's implementation with the evidence in the test. Check receiver or owning type, argument roles, and observable behavior. Use these details to distinguish overloads or same-named functions. Similar names, signatures, or retrieval order alone are insufficient.
-3. Select the candidate that implements the business entry exercised by the test. Supporting calls such as setup, object construction, logging, and internal helpers need their own verified business behavior to qualify. A test can confirm multiple distinct business operations. Select each independently supported entry once.
-4. Leave an operation unassigned when its candidate is missing, its implementation is insufficient, or multiple different candidates fit equally well. Retain any other independently confirmed candidates. Return None when none can be confirmed.
+3. Select the candidate that implements the business entry exercised by the test. Supporting calls qualify only when the test verifies their own business behavior. A test can confirm multiple distinct business operations. Select each independently supported entry once.
+4. Leave an operation unassigned when its candidate is missing, its implementation is insufficient, or multiple different candidates fit equally well. Retain any other independently confirmed candidates.
 
 Output
-Return only a JSON array of distinct candidate numbers, such as [2] or [1,3], or [] when no candidate qualifies. Use the supplied numbers starting at 1. Omit explanations, Markdown fences, and additional fields."""
+Return exactly one bare JSON array containing all and only the qualifying candidate numbers. Use the supplied integer candidate numbers exactly once each. Return [] only when no candidate qualifies.
+Valid output examples: [2] for one match, [1, 3] for two matches, and [] for no match.
+Invalid outputs: None, [None], null, and [null]. Quoted numbers, duplicate numbers, and numbers absent from the supplied candidates are also invalid.
+Before sending, verify that the entire reply is a JSON array of distinct supplied integers. Omit Markdown fences, explanations, and any extra text. If asked to correct a format error, return the complete array from your candidate decision in the required format."""
 
 
 def build_messages(system_prompt, payload):
