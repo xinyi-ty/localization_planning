@@ -3,9 +3,10 @@ from copy import deepcopy
 import logging
 
 from . import llm
+from .codegraph import CodeGraph
 from .file_context import check_snapshot, prompt_files
 from .prompts import PURE_PLAN_PROMPT, build_messages
-from .public_test_analysis import reference_identity
+from .public_test_analysis import reference_identity, required_units, unit_identity
 
 logger = logging.getLogger(__name__)
 
@@ -45,12 +46,19 @@ def finalize_batches(
                                       require_all=require_all))
 
 
-def plan_tests(analysis: dict) -> dict[int, list[dict]]:
-    """纯模型分批只读取基本用例清单和原文，按通用覆盖规则验收。"""
+def plan_tests(analysis: dict, graph: CodeGraph) -> dict[int, list[dict]]:
+    """结合原公测和已确认的调用关系生成并校验完整批次。"""
     check_snapshot(analysis['snapshot'])
     cases = [row['case'] for row in analysis['cases']]
     files = [name for name, record in analysis['files'].items() if 'source' in record]
-    payload = {'language': analysis['language'], 'cases': cases, 'files': prompt_files(analysis, files)}
+    case_units = {unit_identity(row['unit']): row['case'] for row in analysis['cases']}
+    dependencies = []
+    for origin, case in case_units.items():
+        reached = required_units(analysis, [case], graph)
+        for target in sorted((reached & case_units.keys()) - {origin}):
+            dependencies.append({'case': case, 'requires': case_units[target]})
+    payload = {'language': analysis['language'], 'cases': cases, 'files': prompt_files(analysis, files),
+               'public_test_dependencies': dependencies}
     labels = [{'case': row['case'], 'testIdentity': row['testIdentity']}
               for row in analysis['cases'] if row.get('testIdentity')]
     if labels:
@@ -59,6 +67,13 @@ def plan_tests(analysis: dict) -> dict[int, list[dict]]:
     try:
         response = llm._call_model(messages)
         result = _validate_batches(llm.json_response(response), cases, require_all=True)
+        owners = {reference_identity(case): number for number, batch in result.items() for case in batch}
+        for edge in dependencies:
+            case = reference_identity(edge['case'])
+            required = reference_identity(edge['requires'])
+            if owners[required] > owners[case]:
+                raise ValueError(f"分批违反公测调用约束：第 {owners[case]} 批 {edge['case']} "
+                                 f"依赖第 {owners[required]} 批 {edge['requires']}")
     except (ValueError, OSError) as exc:
         logger.error('纯LLM分批失败：%s', exc)
         raise

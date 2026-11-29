@@ -1,17 +1,18 @@
 """通过 LLM 组装累计公测文件，统一校验发布。"""
 import base64
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Iterator
 from copy import deepcopy
 import logging
 import os
+import re
 import symtable
 from pathlib import Path
 import tempfile
 
 from . import llm
 from .codegraph import CodeGraph, GraphError, request_scope
-from .file_context import SourceText, check_snapshot, snapshot_roots, prompt_files, python_statements
+from .file_context import SourceText, check_snapshot, snapshot_roots, prompt_files, python_statements, code_text
 from .prompts import RANGE_ASSEMBLY_PROMPT, build_messages
 from .public_test_analysis import (analyze_tests, reference_identity, unit_identity, unit_reference,
                             import_bindings, binding_name, required_units, test_label, unit_evidence)
@@ -33,6 +34,47 @@ def source_items(text, language):
     return items
 
 
+def _owner_lines(source: str, first: int, last: int, language: str) -> set[int]:
+    """用上游类型范围确认类壳，只选边界和所属命名空间行。"""
+    masked = code_text(source, language)
+    lines = masked.splitlines(keepends=True)
+    if not 1 <= first < last <= len(lines):
+        return set()
+    start = sum(map(len, lines[:first - 1]))
+    end = start + sum(map(len, lines[first - 1:last]))
+    opening = masked.find('{', start, end)
+    closing = masked.rfind('}', start, end)
+    if not start <= opening < closing or lines[last - 1].strip() != '}':
+        return set()
+
+    # 屏蔽字符串和注释后，用括号配对核实上游类型边界。
+    stack, pairs = [], {}
+    for brace in re.finditer(r'[{}]', masked):
+        if brace[0] == '{':
+            stack.append(brace.start())
+        elif stack:
+            pairs[stack.pop()] = brace.start()
+    if pairs.get(opening) != closing:
+        return set()
+
+    selected = set(range(first, masked.count('\n', 0, opening) + 2)) | {last}
+    if language == 'Java':
+        package = re.search(r'^[ \t]*package\s+[\w.]+[ \t]*;', masked[:start], re.MULTILINE)
+        if package:
+            selected.update(range(masked.count('\n', 0, package.start()) + 1,
+                                  masked.count('\n', 0, package.end()) + 2))
+    else:
+        namespaces = re.finditer(r'^[ \t]*namespace\s+[\w.]+\s*([;{])', masked[:start], re.MULTILINE)
+        for namespace in namespaces:
+            close = pairs.get(namespace.start(1), -1)
+            if namespace[1] == ';' or close > closing:
+                selected.update(range(masked.count('\n', 0, namespace.start()) + 1,
+                                      masked.count('\n', 0, namespace.end()) + 2))
+                if close > closing:
+                    selected.add(masked.count('\n', 0, close) + 1)
+    return selected
+
+
 def prepare_round(
     batches: dict[int, list[dict]], batch_no: int, previous_files: dict[str, str],
     analysis: dict, graph: CodeGraph,
@@ -45,6 +87,18 @@ def prepare_round(
     if any(row['case'] not in cases and unit_identity(row['unit']) in needed for row in analysis['cases']):
         raise ValueError('本轮累计测试调用后批用例，当前分批无法组装')
     required = [unit_reference(unit) for unit in analysis['units'] if unit_identity(unit) in needed]
+    fixed = defaultdict(set)
+    for unit in required:
+        fixed[unit['filePath']].update(range(unit['startLine'], unit['endLine'] + 1))
+    owners = {(row['case']['filePath'], *row['owner_range']) for row in analysis['cases']
+              if row['case'] in cases and row.get('owner_range')}
+    for file, first, last in sorted(owners):
+        fixed[file].update(_owner_lines(analysis['files'][file]['source'], first, last, analysis['language']))
+    for row in analysis['cases']:
+        unit = row['unit']
+        if row['case'] not in cases and fixed.get(unit['filePath'], set()).intersection(
+                range(unit['startLine'], unit['endLine'] + 1)):
+            raise ValueError(f"必保范围与后批用例重叠：{row['case']}")
     # 提示词标注行号，模型返回的范围可以定位到原文件。
     for file in files:
         file['source'] = '\n'.join(f'{i}: {line}' for i, line in enumerate(file['source'].splitlines(), 1))
@@ -54,22 +108,32 @@ def prepare_round(
                     'files': files, 'call_evidence': unit_evidence(analysis, needed)},
         'constraints': {'language': analysis['language'], 'cases': cases,
                         'required_units': required,
+                        'fixed_lines': {name: sorted(lines) for name, lines in sorted(fixed.items())},
                         'target_layout': list(analysis['snapshot']['roots'])},
     }
 
 
-def render_ranges(selection: dict, analysis: dict) -> dict[str, str]:
-    """按原始行号复制片段，Python 单行导入可按原绑定裁剪。"""
+def _import_line(line: str, parts: tuple, bindings: set[str]) -> str:
+    indent, prefix, original, ending = parts
+    kept = [binding for binding in original if binding in bindings]
+    return line if kept == original else indent + prefix + ' ' + ', '.join(kept) + ending
+
+
+def render_ranges(
+    selection: dict, analysis: dict, fixed_lines: dict[str, list[int]],
+) -> dict[str, str]:
+    """合并已确认的原文行和模型范围，按原位渲染。"""
     originals = {name: row['source'] for name, row in analysis['files'].items() if 'source' in row}
-    if not isinstance(selection, dict) or not selection or not selection.keys() <= originals.keys():
+    if not isinstance(selection, dict) or not selection.keys() <= originals.keys() or not (selection or fixed_lines):
         raise ValueError('组装范围为空或包含未知路径')
     files = {}
-    for name, spans in selection.items():
-        if not isinstance(spans, list) or not spans:
+    for name in sorted(selection.keys() | fixed_lines.keys()):
+        spans = selection.get(name, [])
+        if not isinstance(spans, list) or (name in selection and not spans):
             raise ValueError(f'{name} 的保留范围须为非空列表')
         lines = originals[name].splitlines(keepends=True)
         end = 0
-        chunks = []
+        chunks = {n: lines[n - 1] for n in fixed_lines.get(name, ())}
         for span in spans:
             import_selection = (analysis['language'] == 'Python'
                                 and isinstance(span, dict) and span.keys() == {'line', 'bindings'})
@@ -83,20 +147,20 @@ def render_ranges(selection: dict, analysis: dict) -> dict[str, str]:
                 raise ValueError(f'{name} 的保留范围越界、重叠或未按原文顺序排列：{first}–{last}')
             end = last
             if not import_selection:
-                chunks.extend(lines[first - 1:last])
+                chunks.update((n, lines[n - 1]) for n in range(first, last + 1))
                 continue
             parts = import_bindings(lines[first - 1])
             bindings = span['bindings']
             if parts is None or not isinstance(bindings, list) or not bindings or any(
                     not isinstance(binding, str) for binding in bindings):
                 raise ValueError(f'{name}:{first} 须指定原有 Python 单行导入的绑定')
-            indent, prefix, original_bindings, ending = parts
-            if len(set(bindings)) != len(bindings) or not set(bindings) <= set(original_bindings):
+            if len(set(bindings)) != len(bindings) or not set(bindings) <= set(parts[2]):
                 raise ValueError(f'{name}:{first} 的导入选择包含重复或未知绑定')
-            kept = [binding for binding in original_bindings if binding in bindings]
-            chunks.append(lines[first - 1] if kept == original_bindings
-                          else indent + prefix + ' ' + ', '.join(kept) + ending)
-        files[name] = ''.join(chunks)
+            if first not in fixed_lines.get(name, ()):
+                chunks[first] = _import_line(lines[first - 1], parts, set(bindings))
+        if analysis['language'] == 'Python':
+            _restore_python_imports(originals[name], chunks, name)
+        files[name] = ''.join(chunks[n] for n in sorted(chunks))
     return files
 
 
@@ -111,6 +175,36 @@ def _python_references(text, name):
                           if symbol.is_global() and symbol.is_referenced())
         scopes.extend(scope.get_children())
     return references
+
+
+def _restore_python_imports(source: str, chunks: dict[int, str], file: str) -> None:
+    """按原位补回仍被引用且唯一匹配的顶层单行导入绑定。"""
+    candidate = ''.join(chunks[n] for n in sorted(chunks))
+    references = _python_references(candidate, file)
+    lines = source.splitlines(keepends=True)
+    imports, ambiguous = {}, set()
+    scope = symtable.symtable(source, file, 'exec')
+    for statement in python_statements(source):
+        tokens = [token.string for token in statement]
+        if 'import' not in tokens or tokens[:2] == ['from', '__future__']:
+            continue
+        first = statement[0]
+        line = first.start[0]
+        if first.start[1] == 0 and line == statement[-1].end[0]:
+            parts = import_bindings(lines[line - 1])
+            if parts:
+                imports[line] = parts
+                continue
+        # 复杂或条件导入可能重新绑定同名符号，交由模型选择。
+        ambiguous.update(references if '*' in tokens else tokens)
+    references.difference_update(ambiguous)
+    occurrences = Counter(binding_name(binding) for parts in imports.values() for binding in parts[2])
+    available = {name for name in references if occurrences[name] == 1 and not scope.lookup(name).is_assigned()}
+    for line, parts in imports.items():
+        needed = {binding for binding in parts[2] if binding_name(binding) in available}
+        if needed:
+            current = import_bindings(chunks.get(line, ''))
+            chunks[line] = _import_line(lines[line - 1], parts, needed | set(current[2] if current else ()))
 
 
 def _future_imports(text):
@@ -150,7 +244,9 @@ def _validate_files(
     expected = Counter(case_signature(analysis, row) for row in analysis['cases'] if row['case'] in constraints['cases'])
     actual = Counter(case_signature(observed, row) for row in observed['cases'])
     if actual != expected:
-        raise ValueError('上游复核发现未来用例、遗漏或重复用例')
+        missing = [f'{file} {owner}.{name}' for file, owner, name, _ in (expected - actual).elements()]
+        extra = [f'{file} {owner}.{name}' for file, owner, name, _ in (actual - expected).elements()]
+        raise ValueError(f'上游复核发现未来用例、遗漏或重复用例：缺失或原文不符 {missing}，额外 {extra}')
     # 按原始定义核对正文，保留辅助代码与当前轮测试的实际实现。
     required = {unit_identity(ref) for ref in constraints['required_units']}
     present = Counter((unit['filePath'], unit['source'].strip()) for unit in observed['units'])
@@ -174,8 +270,9 @@ def _validate_files(
             retained = _python_references(text, name)
             before = Counter(item for item in source_items(original, 'Python') if item[0] == 'import')
             after = Counter(item for item in source_items(text, 'Python') if item[0] == 'import')
-            if any(binding_name(item[-1]) in retained for item in before - after):
-                raise ValueError('组装删除了保留代码仍引用的导入：' + name)
+            missing = sorted(binding_name(item[-1]) for item in before - after if binding_name(item[-1]) in retained)
+            if missing:
+                raise ValueError(f'组装删除了保留代码仍引用的导入：{name} {missing}')
             # 按逻辑行比对整个编译指令，覆盖带括号的多行导入。
             if _future_imports(original) != _future_imports(text):
                 raise ValueError('组装删除或改变了原有编译指令：' + name)
@@ -190,7 +287,8 @@ def _assemble_round(stage: dict, analysis: dict, graph: CodeGraph, number: int) 
         check_snapshot(analysis['snapshot'])
         response = llm._call_model(build_messages(RANGE_ASSEMBLY_PROMPT, payload))
         try:
-            files = render_ranges(llm.json_response(response), analysis)
+            selection = llm.json_response(response, allow_json_fence=True)
+            files = render_ranges(selection, analysis, constraints['fixed_lines'])
             logger.info('LLM组装完成，用量：%s', response.get('usage'))
             _validate_files(files, constraints, analysis, graph)
         except (ValueError, SyntaxError) as exc:

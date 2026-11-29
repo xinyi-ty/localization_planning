@@ -106,11 +106,14 @@ def _collect_test_nodes(directories, root, files, language, graph):
                 ref = rebase_key(node, directory, root)
                 container = located.get('container')
                 scope = ''
+                owner_range = None
                 if container:
                     parent = graph.content(directory, node=container)['node']
                     scope = parent.get('qualifiedName', container['name'])
+                    if language in {'Java', 'C#'} and parent['filePath'] == node['filePath']:
+                        owner_range = (parent['startLine'], parent['endLine'])
                 rows.append({'case': ref, 'unit': unit_reference(unit), 'container': scope,
-                             'testIdentity': node.get('testIdentity')})
+                             'owner_range': owner_range, 'testIdentity': node.get('testIdentity')})
     if not rows:
         raise ValueError('上游索引和测试标记未识别到公测用例')
     seen = set()

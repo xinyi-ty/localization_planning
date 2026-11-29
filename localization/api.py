@@ -67,7 +67,7 @@ class Localization:
         """分批接口，返回批次编号到本批新增用例列表的映射。"""
         if pair_name(translation_pair) != self.pair:
             raise ValueError('请求翻译对与实例绑定的翻译对不一致')
-        return plan_tests(self._test_analysis(self._project(repository_name, fresh=True)))
+        return plan_tests(self._test_analysis(self._project(repository_name, fresh=True)), self.graph)
 
     @request_scope
     def assemble_tests(

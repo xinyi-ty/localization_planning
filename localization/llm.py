@@ -3,6 +3,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 from urllib import request
 from urllib.parse import urlsplit, urlunsplit
 
@@ -71,13 +72,19 @@ def _json_object(pairs):
     return result
 
 
-def json_response(response):
+def json_response(response, *, allow_json_fence: bool = False) -> dict:
     """检查完整模型回复并读取JSON对象，失败由业务路径决定处理方式。"""
     if not isinstance(response, dict) or 'content' not in response:
         raise ValueError('模型响应缺少content')
     if response.get('finish_reason') not in (None, 'stop'):
         raise ValueError('模型输出未完整结束')
     content = response['content']
+    if allow_json_fence and isinstance(content, str):
+        # 组装模型可能把完整的 JSON 对象包在代码围栏里。
+        fenced = re.fullmatch(r'```json[ \t]*\r?\n(.*?)\r?\n[ \t]*```', content.strip(),
+                              flags=re.DOTALL | re.IGNORECASE)
+        if fenced:
+            content = fenced[1]
     value = json.loads(content, object_pairs_hook=_json_object) if isinstance(content, str) else content
     if not isinstance(value, dict):
         raise ValueError('模型须返回JSON对象')
