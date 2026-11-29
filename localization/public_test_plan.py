@@ -46,34 +46,65 @@ def finalize_batches(
                                       require_all=require_all))
 
 
+def parse_plan_reply(response: dict) -> dict[int | str, list[int]]:
+    """解析批次编号和各批新增用例的整数编号。"""
+    batches = llm.json_response(response)
+    if not batches:
+        raise llm.ReplyFormatError('分批回复须包含至少一批')
+    for batch, numbers in batches.items():
+        if type(batch) is not int and not (isinstance(batch, str) and batch.isascii() and batch.isdecimal()):
+            raise llm.ReplyFormatError(f'批次键须为十进制编号：{batch!r}')
+        if not isinstance(numbers, list) or not numbers or any(type(number) is not int for number in numbers):
+            raise llm.ReplyFormatError(f'第 {batch} 批须为非空用例编号列表，编号须为整数')
+    return batches
+
+
+def validate_plan(batches: dict, cases: list[dict], dependencies: list[dict]) -> dict[int, list[dict]]:
+    """核对完整用例集以及已经确认的公测调用顺序。"""
+    result = _validate_batches(batches, cases, require_all=True)
+    owners = {reference_identity(case): number for number, batch in result.items() for case in batch}
+    for edge in dependencies:
+        case = reference_identity(edge['case'])
+        required = reference_identity(edge['requires'])
+        if owners[required] > owners[case]:
+            raise ValueError(f"分批违反公测调用约束：第 {owners[case]} 批 {edge['case']} "
+                             f"依赖第 {owners[required]} 批 {edge['requires']}")
+    return result
+
+
 def plan_tests(analysis: dict, graph: CodeGraph) -> dict[int, list[dict]]:
     """结合原公测和已确认的调用关系生成并校验完整批次。"""
     check_snapshot(analysis['snapshot'])
-    cases = [row['case'] for row in analysis['cases']]
+    # 编号仅在本次分批中使用，还原时从同一清单取回原始用例记录。
+    cases = {}
+    numbered_cases = []
+    case_units = {}
+    for number, row in enumerate(analysis['cases'], 1):
+        cases[number] = row['case']
+        case_units[unit_identity(row['unit'])] = number
+        numbered = {**row['case'], 'number': number}
+        if row.get('testIdentity'):
+            numbered['testIdentity'] = row['testIdentity']
+        numbered_cases.append(numbered)
+
     files = [name for name, record in analysis['files'].items() if 'source' in record]
-    case_units = {unit_identity(row['unit']): row['case'] for row in analysis['cases']}
     dependencies = []
-    for origin, case in case_units.items():
-        reached = required_units(analysis, [case], graph)
+    for origin, number in case_units.items():
+        reached = required_units(analysis, [cases[number]], graph)
         for target in sorted((reached & case_units.keys()) - {origin}):
-            dependencies.append({'case': case, 'requires': case_units[target]})
-    payload = {'language': analysis['language'], 'cases': cases, 'files': prompt_files(analysis, files),
+            dependencies.append({'case': number, 'requires': case_units[target]})
+    payload = {'language': analysis['language'], 'cases': numbered_cases, 'files': prompt_files(analysis, files),
                'public_test_dependencies': dependencies}
-    labels = [{'case': row['case'], 'testIdentity': row['testIdentity']}
-              for row in analysis['cases'] if row.get('testIdentity')]
-    if labels:
-        payload['test_identities'] = labels
     messages = build_messages(PURE_PLAN_PROMPT, payload)
     try:
-        response = llm._call_model(messages)
-        result = _validate_batches(llm.json_response(response), cases, require_all=True)
-        owners = {reference_identity(case): number for number, batch in result.items() for case in batch}
-        for edge in dependencies:
-            case = reference_identity(edge['case'])
-            required = reference_identity(edge['requires'])
-            if owners[required] > owners[case]:
-                raise ValueError(f"分批违反公测调用约束：第 {owners[case]} 批 {edge['case']} "
-                                 f"依赖第 {owners[required]} 批 {edge['requires']}")
+        selected, response = llm.request_with_format_repair(messages, parse_plan_reply, '分批')
+        try:
+            batches = {batch: [cases[number] for number in numbers] for batch, numbers in selected.items()}
+        except KeyError as exc:
+            raise ValueError(f'分批回复包含清单外用例编号：{exc.args[0]}') from exc
+
+        linked_cases = [{'case': cases[edge['case']], 'requires': cases[edge['requires']]} for edge in dependencies]
+        result = validate_plan(batches, list(cases.values()), linked_cases)
     except (ValueError, OSError) as exc:
         logger.error('纯LLM分批失败：%s', exc)
         raise

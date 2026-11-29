@@ -249,30 +249,35 @@ def verify_source_tests(case, context, shortlist, results, records, source_langu
     return [shortlist[i - 1] for i in selected]
 
 
+def parse_review_numbers(response: dict) -> list[int]:
+    """解析编号数组，空数组表示模型确认没有候选。"""
+    numbers = llm.json_response(response, expected=list)
+    if any(type(number) is not int for number in numbers):
+        raise llm.ReplyFormatError('模型须返回整数候选编号数组，没有候选时返回 []')
+    return numbers
+
+
+def validate_review_numbers(numbers: list[int], count: int) -> None:
+    """拒绝越界或重复编号。"""
+    if any(not 1 <= number <= count for number in numbers):
+        raise ValueError(f'候选编号须在 1 到 {count} 之间')
+    if len(set(numbers)) != len(numbers):
+        raise ValueError('模型回复包含重复候选编号')
+
+
 def review_numbers(prompt: str, payload: dict, count: int, stage: str) -> tuple[list[int], dict | None]:
     case = payload['case']
     messages = build_messages(prompt, payload)
     try:
-        response = llm._call_model(messages)
+        selected, response = llm.request_with_format_repair(messages, parse_review_numbers, f'{stage}核验 case={case}')
+        validate_review_numbers(selected, count)
     except OSError as exc:
         exc.add_note(f'{stage}核验调用失败 case={case}')
         raise
-    try:
-        if not isinstance(response, dict) or response.get('finish_reason') != 'stop':
-            raise ValueError('模型回复未完整结束')
-        text = response.get('content')
-        if not isinstance(text, str):
-            raise ValueError('模型回复缺少文本content')
-        selected = None if text.strip() == 'None' else json.loads(text)
-        if selected is None or selected == []:
-            logger.warning('%s核验未确认候选 case=%s', stage, case)
-            return [], None
-        if not isinstance(selected, list) or any(type(i) is not int or not 1 <= i <= count for i in selected):
-            raise ValueError('模型须返回候选编号列表或None')
-        if len(set(selected)) != len(selected):
-            raise ValueError('模型回复包含重复候选编号')
     except ValueError as exc:
         raise ValueError(f'{stage}核验回复无效 case={case}：{exc}') from exc
+    if not selected:
+        logger.warning('%s核验未确认候选 case=%s', stage, case)
     return selected, response.get('usage')
 
 

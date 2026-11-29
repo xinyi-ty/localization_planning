@@ -24,7 +24,7 @@ Return one JSON object containing exactly files, missing, source_to_target, and 
 - source_to_target maps supplied source file paths to nonempty lists of valid target business file paths. Associate every returned file with the source it serves, including any supporting package files. Existing target files may be referenced when they provide the implementation.
 - implemented is a list of exact three-field source keys (filePath, name, startLine) copied from source_entries. Include only entries actually implemented for this batch and associated with a target path. Using an already existing implementation is valid when its behavior is present. Do not claim other methods merely because they appear in a source block.
 
-Return the JSON object alone."""
+Return the JSON object alone. Omit Markdown fences and explanatory text. In files, encode plain source code as JSON strings without code fences."""
 
 
 LATER_BATCH_PROMPT = """INCREMENTAL UPDATE

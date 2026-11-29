@@ -1,14 +1,19 @@
 """共享模型配置、HTTP调用与JSON回复检查。"""
+from collections.abc import Callable
 import json
+import logging
 import math
 import os
 from pathlib import Path
 import re
+from typing import TypeVar
 from urllib import request
 from urllib.parse import urlsplit, urlunsplit
 
 from dotenv import dotenv_values
 
+T = TypeVar('T')
+logger = logging.getLogger(__name__)
 ENV_FILE = Path(__file__).resolve().parent.parent / '.env'
 
 
@@ -67,25 +72,56 @@ def _json_object(pairs):
     result = {}
     for key, value in pairs:
         if key in result:
-            raise ValueError('模型JSON包含重复键')
+            raise ReplyFormatError(f'模型JSON包含重复键：{key!r}')
         result[key] = value
     return result
 
 
-def json_response(response, *, allow_json_fence: bool = False) -> dict:
-    """检查完整模型回复并读取JSON对象，失败由业务路径决定处理方式。"""
+class ReplyFormatError(ValueError):
+    """模型已完成输出，但回复格式未满足约定。"""
+
+
+def json_response(response: dict, *, expected: type[dict] | type[list] = dict) -> dict | list:
+    """接受裸 JSON 或包住整个回复的一个 json 代码块。"""
     if not isinstance(response, dict) or 'content' not in response:
         raise ValueError('模型响应缺少content')
     if response.get('finish_reason') not in (None, 'stop'):
-        raise ValueError('模型输出未完整结束')
+        raise ValueError(f"模型输出未完整结束：{response['finish_reason']}")
     content = response['content']
-    if allow_json_fence and isinstance(content, str):
-        # 组装模型可能把完整的 JSON 对象包在代码围栏里。
+    if isinstance(content, str):
         fenced = re.fullmatch(r'```json[ \t]*\r?\n(.*?)\r?\n[ \t]*```', content.strip(),
                               flags=re.DOTALL | re.IGNORECASE)
-        if fenced:
-            content = fenced[1]
-    value = json.loads(content, object_pairs_hook=_json_object) if isinstance(content, str) else content
-    if not isinstance(value, dict):
-        raise ValueError('模型须返回JSON对象')
-    return value
+        try:
+            content = json.loads(fenced[1] if fenced else content, object_pairs_hook=_json_object)
+        except json.JSONDecodeError as exc:
+            raise ReplyFormatError(f'模型JSON格式无效：{exc}') from exc
+    if not isinstance(content, expected):
+        raise ReplyFormatError('模型须返回JSON对象' if expected is dict else '模型须返回JSON数组')
+    return content
+
+
+def request_with_format_repair(
+    messages: list[dict[str, str]], validate: Callable[[dict], T], stage: str,
+    *, send: Callable[[list[dict[str, str]]], dict] | None = None,
+) -> tuple[T, dict]:
+    """对已完成但格式无效的回复反馈一次，内容校验失败交给调用方。"""
+    send = send or _call_model
+    response = send(messages)
+    try:
+        return validate(response), response
+    except ReplyFormatError as exc:
+        logger.warning('%s回复格式无效，交给模型修正一次：%s。原回复：%r', stage, exc, response)
+        correction = {
+            'role': 'user',
+            'content': f'The previous reply failed output-format validation: {exc}\n'
+                       'Return the complete answer again in the exact JSON format required above. '
+                       'Omit Markdown fences and explanations.',
+        }
+    response = send([*messages, correction])
+    try:
+        result = validate(response)
+    except ValueError as exc:
+        logger.error('%s格式修正后未通过：%s。修正回复：%r', stage, exc, response)
+        raise
+    logger.info('%s格式修正回复：%r', stage, response)
+    return result, response

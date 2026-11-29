@@ -2,11 +2,12 @@
 
 import json
 from pathlib import Path, PurePosixPath
+import re
 from urllib.error import HTTPError
 
 from localization.codegraph import symbol_identity, symbol_key
 from localization.file_context import SourceText
-from localization.llm import _call_model, json_response
+from localization.llm import ReplyFormatError, _call_model, json_response, request_with_format_repair
 
 from .system_prompt import build_translation_messages
 from .target_project import PublishedTranslation
@@ -83,17 +84,21 @@ def validated_files(
     """检查完整回复、文件范围及关联，再交给写入阶段。"""
     payload = json_response(response)
     if set(payload) != {"files", "missing", "source_to_target", "implemented"}:
-        raise ValueError("翻译回复须且仅含 files、missing、source_to_target 和 implemented")
+        raise ReplyFormatError("翻译回复须且仅含 files、missing、source_to_target 和 implemented")
     missing, files = payload["missing"], payload["files"]
     if not isinstance(missing, list) or any(not isinstance(v, str) or not v.strip() for v in missing):
-        raise ValueError("missing 必须是非空字符串组成的列表或空列表")
+        raise ReplyFormatError("missing 必须是非空字符串组成的列表或空列表")
     if missing:
         raise ValueError("模型声明缺少实现：" + "、".join(missing))
     if not isinstance(files, dict):
-        raise ValueError("files 须为目标路径到完整源代码的字典")
+        raise ReplyFormatError("files 须为目标路径到完整源代码的字典")
 
     produced = {}
     for name, source in files.items():
+        if not isinstance(source, str):
+            raise ReplyFormatError(f"业务源码须为字符串：{name!r}")
+        if re.fullmatch(r"```[^\r\n]*\r?\n.*?\r?\n[ \t]*```", source.strip(), re.DOTALL):
+            raise ReplyFormatError(f"业务源码含 Markdown 围栏：{name!r}")
         path = PurePosixPath(name)
         allowed = any(path.is_relative_to(root) and path.suffix in suffixes
                       for root, suffixes in SOURCE_LAYOUTS[language].items())
@@ -110,8 +115,8 @@ def validated_files(
             raise ValueError(f"业务源码路径与现有工程或本批写入范围冲突：{name!r}")
         # Python 包标记允许为空，首批须包含实际业务实现。
         empty_package = language == "Python" and path.name == "__init__.py"
-        if not isinstance(source, str) or (not source.strip() and not empty_package):
-            raise ValueError(f"业务源码为空或格式无效：{name!r}")
+        if not source.strip() and not empty_package:
+            raise ValueError(f"业务源码为空：{name!r}")
         produced[target] = source.encode("utf-8")
     if number == 1 and not any(source.strip() for source in files.values()):
         raise ValueError("首批未返回非空业务源码文件")
@@ -119,14 +124,16 @@ def validated_files(
         raise ValueError("模型返回的业务路径同时用作文件和目录")
 
     relationships = payload["source_to_target"]
-    if not isinstance(relationships, dict) or not relationships.keys() <= source_paths:
+    if not isinstance(relationships, dict):
+        raise ReplyFormatError("source_to_target 须为源文件路径到目标路径列表的字典")
+    if not relationships.keys() <= source_paths:
         raise ValueError("source_to_target 包含未提供的源文件")
     known_targets = business_files | files.keys()
     linked = set()
     for source, targets in relationships.items():
-        if (not isinstance(targets, list) or not targets
-                or any(not isinstance(target, str) or target not in known_targets for target in targets)
-                or len(set(targets)) != len(targets)):
+        if not isinstance(targets, list) or any(not isinstance(target, str) for target in targets):
+            raise ReplyFormatError(f"目标路径须为字符串列表：{source}")
+        if not targets or not set(targets) <= known_targets or len(set(targets)) != len(targets):
             raise ValueError(f"源文件关联的目标路径无效：{source}")
         linked.update(targets)
     if not files.keys() <= linked:
@@ -134,13 +141,17 @@ def validated_files(
 
     implemented = payload["implemented"]
     if not isinstance(implemented, list):
-        raise ValueError("implemented 须为源函数定位键列表")
+        raise ReplyFormatError("implemented 须为源函数定位键列表")
     known_entries = {symbol_identity(key) for key in entries}
     confirmed = set()
     for item in implemented:
+        if (not isinstance(item, dict) or set(item) != {"name", "filePath", "startLine"}
+                or not isinstance(item["name"], str) or not isinstance(item["filePath"], str)
+                or type(item["startLine"]) is not int):
+            raise ReplyFormatError(f"implemented 项须包含 filePath、name 和整数 startLine：{item}")
         key = symbol_key(item)
         identity = symbol_identity(key)
-        if item != key or identity not in known_entries or identity in confirmed:
+        if identity not in known_entries or identity in confirmed:
             raise ValueError(f"已实现项不是本批待实现的唯一源函数定位键：{item}")
         if key["filePath"] not in relationships:
             raise ValueError(f"已实现函数缺少目标文件关联：{item}")
@@ -194,25 +205,31 @@ def translate_batch(
         "production_layout": {path: sorted(suffixes) for path, suffixes in SOURCE_LAYOUTS[target_language].items()},
     }
     messages = build_translation_messages(context, build_files)
-    request = json.dumps(messages, ensure_ascii=False, indent=2).encode("utf-8")
-    (logs / "translation_request.json").write_bytes(request)
-    try:
-        response = _call_model(messages)
-    except OSError as exc:
-        exc.add_note(f"翻译请求规模 {len(request)} 字节，完整请求见 translation_request.json")
-        if isinstance(exc, HTTPError):
-            try:
-                (logs / "translation_response.txt").write_bytes(exc.read())
-            except OSError as log_error:
-                exc.add_note(f"无法保存模型错误响应：{log_error}")
-        raise
-    (logs / "translation_response.json").write_text(
-        json.dumps(response, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    files, relationships, implemented = validated_files(
-        response, project, target_language, batch["batch"], source_paths, entries,
-        target_files, previous.files,
-    )
+    def send(request_messages: list[dict[str, str]]) -> dict:
+        # 修正请求有独立日志，与首份请求和回复一起保留。
+        prefix = "translation_repair" if len(request_messages) > len(messages) else "translation"
+        request = json.dumps(request_messages, ensure_ascii=False, indent=2).encode("utf-8")
+        (logs / f"{prefix}_request.json").write_bytes(request)
+        try:
+            response = _call_model(request_messages)
+        except OSError as exc:
+            exc.add_note(f"翻译请求规模 {len(request)} 字节，完整请求见 {prefix}_request.json")
+            if isinstance(exc, HTTPError):
+                try:
+                    (logs / f"{prefix}_response.txt").write_bytes(exc.read())
+                except OSError as log_error:
+                    exc.add_note(f"无法保存模型错误响应：{log_error}")
+            raise
+        (logs / f"{prefix}_response.json").write_text(
+            json.dumps(response, ensure_ascii=False, indent=2), encoding="utf-8")
+        return response
+
+    def validate(response: dict) -> tuple[dict[Path, bytes], dict[str, list[str]], list[dict]]:
+        return validated_files(response, project, target_language, batch["batch"], source_paths, entries,
+                               target_files, previous.files)
+
+    (files, relationships, implemented), _ = request_with_format_repair(messages, validate, "翻译", send=send)
     for path, raw in files.items():
         path.parent.mkdir(parents=True, exist_ok=True)
         mode = "wb" if path.relative_to(project).as_posix() in target_files else "xb"

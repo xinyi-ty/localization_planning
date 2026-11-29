@@ -286,16 +286,19 @@ def _assemble_round(stage: dict, analysis: dict, graph: CodeGraph, number: int) 
     for attempt in (1, 2):
         check_snapshot(analysis['snapshot'])
         response = llm._call_model(build_messages(RANGE_ASSEMBLY_PROMPT, payload))
+        if attempt == 2:
+            logger.info('第%s轮组装修正回复：%r', number, response)
         try:
-            selection = llm.json_response(response, allow_json_fence=True)
+            selection = llm.json_response(response)
             files = render_ranges(selection, analysis, constraints['fixed_lines'])
             logger.info('LLM组装完成，用量：%s', response.get('usage'))
             _validate_files(files, constraints, analysis, graph)
         except (ValueError, SyntaxError) as exc:
-            if attempt == 2:
+            if attempt == 2 or response.get('finish_reason') not in (None, 'stop'):
+                logger.error('第%s轮原文范围组装未通过：%s。模型回复：%r', number, exc, response)
                 raise
             check_snapshot(analysis['snapshot'])
-            logger.warning('第%s轮原文范围组装未通过校验，交给模型修正一次：%s', number, exc)
+            logger.warning('第%s轮原文范围组装未通过校验，交给模型修正一次：%s。原回复：%r', number, exc, response)
             payload['validation_error'] = str(exc)
         else:
             break
