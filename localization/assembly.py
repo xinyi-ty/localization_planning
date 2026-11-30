@@ -1,5 +1,5 @@
 """通过 LLM 组装累计公测文件，统一校验发布。"""
-import base64
+import shutil
 from collections import Counter, defaultdict
 from collections.abc import Iterator
 from copy import deepcopy
@@ -15,7 +15,7 @@ from .codegraph import CodeGraph, GraphError, request_scope
 from .file_context import SourceText, check_snapshot, snapshot_roots, prompt_files, python_statements, code_text
 from .prompts import RANGE_ASSEMBLY_PROMPT, build_messages
 from .public_test_analysis import (analyze_tests, reference_identity, unit_identity, unit_reference,
-                            import_bindings, binding_name, required_units, test_label, unit_evidence)
+                            import_bindings, binding_name, required_units, test_label)
 from .public_test_plan import finalize_batches
 
 logger = logging.getLogger(__name__)
@@ -151,7 +151,7 @@ def prepare_round(
     return {
         'context': {'language': analysis['language'], 'cases': cases,
                     'previous_files': deepcopy(previous_files), 'new_cases': batches[batch_no],
-                    'files': files, 'call_evidence': unit_evidence(analysis, needed)},
+                    'files': files},
         'constraints': {'language': analysis['language'], 'cases': cases,
                         'required_units': required,
                         'fixed_lines': {name: sorted(lines) for name, lines in sorted(fixed.items())},
@@ -177,33 +177,24 @@ def render_ranges(
         spans = selection.get(name, [])
         if not isinstance(spans, list) or (name in selection and not spans):
             raise ValueError(f'{name} 的保留范围须为非空列表')
+        if len(spans) == 2 and all(type(line) is int for line in spans):
+            logger.info('组装回复的单区间已转为区间列表：%s %s', name, spans)
+            spans = [spans]
         lines = originals[name].splitlines(keepends=True)
         end = 0
         chunks = {n: lines[n - 1] for n in fixed_lines.get(name, ())}
         for span in spans:
-            import_selection = (analysis['language'] == 'Python'
-                                and isinstance(span, dict) and span.keys() == {'line', 'bindings'})
-            if import_selection:
-                first = last = span['line']
-            elif isinstance(span, list) and len(span) == 2:
-                first, last = span
-            else:
-                raise ValueError(f'{name} 的保留范围须为 [起始行, 结束行] 或 Python 单行导入选择')
+            if not isinstance(span, list) or len(span) != 2:
+                raise ValueError(f'{name} 的保留范围须为 [起始行, 结束行]')
+            first, last = span
             if type(first) is not int or type(last) is not int or not end < first <= last <= len(lines):
                 raise ValueError(f'{name} 的保留范围越界、重叠或未按原文顺序排列：{first}–{last}')
             end = last
-            if not import_selection:
-                chunks.update((n, lines[n - 1]) for n in range(first, last + 1))
-                continue
-            parts = import_bindings(lines[first - 1])
-            bindings = span['bindings']
-            if parts is None or not isinstance(bindings, list) or not bindings or any(
-                    not isinstance(binding, str) for binding in bindings):
-                raise ValueError(f'{name}:{first} 须指定原有 Python 单行导入的绑定')
-            if len(set(bindings)) != len(bindings) or not set(bindings) <= set(parts[2]):
-                raise ValueError(f'{name}:{first} 的导入选择包含重复或未知绑定')
-            if first not in fixed_lines.get(name, ()):
-                chunks[first] = _import_line(lines[first - 1], parts, set(bindings))
+            chunks.update((n, lines[n - 1]) for n in range(first, last + 1))
+        if analysis['language'] in {'Rust', 'Java', 'C#'}:
+            candidate = ''.join(chunks[n] for n in sorted(chunks))
+            for line_no in _required_import_lines(originals[name], candidate, analysis['language']):
+                chunks[line_no] = lines[line_no - 1]
         if analysis['language'] == 'Python':
             try:
                 _restore_python_imports(originals[name], chunks, name)
@@ -220,6 +211,64 @@ def render_ranges(
                 raise
         files[name] = ''.join(chunks[n] for n in sorted(chunks))
     return files
+
+
+def _rust_use_bindings(line: str) -> list[str]:
+    """提取 Rust 顶层单路径、分组 use 与 extern crate 导入的本地绑定名。"""
+    single = re.fullmatch(
+        r'(?:pub(?:\([^)]*\))?\s+)?use[ \t]+(?:::)?(?:\w+::)*(\w+)(?:[ \t]+as[ \t]+(\w+))?[ \t]*;[ \t]*',
+        line,
+    )
+    if single:
+        return [single.group(2) or single.group(1)]
+    grouped = re.fullmatch(
+        r'(?:pub(?:\([^)]*\))?\s+)?use[ \t]+(?:::)?((?:\w+::)+)\{([^;{}]+)\}[ \t]*;[ \t]*',
+        line,
+    )
+    if grouped:
+        prefix_tail = grouped.group(1).rstrip(':').rsplit('::', 1)[-1]
+        names: list[str] = []
+        for part in grouped.group(2).split(','):
+            item = part.strip()
+            if not item or item == '*' or item.endswith('::*'):
+                continue
+            target, _, alias = item.partition(' as ')
+            target = target.strip()
+            if alias.strip():
+                names.append(alias.strip())
+            elif target == 'self':
+                names.append(prefix_tail)
+            else:
+                names.append(target.rsplit('::', 1)[-1])
+        return names
+    extern = re.fullmatch(r'extern[ \t]+crate[ \t]+(\w+)(?:[ \t]+as[ \t]+(\w+))?[ \t]*;[ \t]*', line)
+    return [extern.group(2) or extern.group(1)] if extern else []
+
+
+def _required_import_lines(original: str, candidate: str, language: str) -> set[int]:
+    """从文件级显式导入判断仍在使用的原文行，覆盖 Rust、Java 与 C# 别名导入。"""
+    if language not in {'Rust', 'Java', 'C#'}:
+        return set()
+    bindings: dict[str, list[int]] = {}
+    preceding = ''
+    for line_no, line in enumerate(code_text(original, language).splitlines(), 1):
+        names: list[str] = []
+        if language == 'Rust' and not preceding.startswith('#['):
+            names = _rust_use_bindings(line)
+        elif language == 'Java':
+            match = re.fullmatch(r'import[ \t]+(?:static[ \t]+)?(?:\w+\.)+(\w+)[ \t]*;[ \t]*', line)
+            if match:
+                names = [match.group(1)]
+        elif language == 'C#':
+            match = re.fullmatch(r'(?:global[ \t]+)?using[ \t]+(\w+)[ \t]*=[ \t]*[^;]+;[ \t]*', line)
+            if match:
+                names = [match.group(1)]
+        for name in names:
+            bindings.setdefault(name, []).append(line_no)
+        if line.strip():
+            preceding = line.strip()
+    referenced = set(re.findall(r'(?<![\w:.])[A-Za-z_]\w*', code_text(candidate, language)))
+    return {lines[0] for name, lines in bindings.items() if name in referenced and len(lines) == 1}
 
 
 def _python_references(text, name):
@@ -260,9 +309,14 @@ def _restore_python_imports(source: str, chunks: dict[int, str], file: str) -> N
     available = {name for name in references if occurrences[name] == 1 and not scope.lookup(name).is_assigned()}
     for line, parts in imports.items():
         needed = {binding for binding in parts[2] if binding_name(binding) in available}
-        if needed:
-            current = import_bindings(chunks.get(line, ''))
-            chunks[line] = _import_line(lines[line - 1], parts, needed | set(current[2] if current else ()))
+        if line in chunks:
+            if any(occurrences[binding_name(binding)] == 1 for binding in parts[2]):
+                if needed:
+                    chunks[line] = _import_line(lines[line - 1], parts, needed)
+                else:
+                    del chunks[line]
+        elif needed:
+            chunks[line] = _import_line(lines[line - 1], parts, needed)
 
 
 def _future_imports(text):
@@ -324,6 +378,14 @@ def _validate_files(
         for item in source_items(text, constraints['language']):
             if not any(candidate == item for candidate in allowed):
                 raise ValueError('组装新增或重排了原文件之外的代码或导入绑定：' + name)
+        if constraints['language'] in {'Rust', 'Java', 'C#'}:
+            original_lines = original.splitlines()
+            candidate_lines = set(text.splitlines())
+            imports = _required_import_lines(original, text, constraints['language'])
+            missing = [f'{i}: {original_lines[i - 1].strip()}'
+                       for i in sorted(imports) if original_lines[i - 1] not in candidate_lines]
+            if missing:
+                raise ValueError(f"组装删除了保留代码仍引用的导入：{name} {', '.join(missing)}")
         if constraints['language'] == 'Python':
             retained = _python_references(text, name)
             before = Counter(item for item in source_items(original, 'Python') if item[0] == 'import')
@@ -342,7 +404,6 @@ def _assemble_round(stage: dict, analysis: dict, graph: CodeGraph, number: int) 
     constraints = stage['constraints']
     payload = {**stage['context'], 'constraints': constraints}
     for attempt in (1, 2):
-        check_snapshot(analysis['snapshot'])
         response = llm._call_model(build_messages(RANGE_ASSEMBLY_PROMPT, payload))
         if attempt == 2:
             logger.info('第%s轮组装修正回复：%r', number, response)
@@ -355,7 +416,6 @@ def _assemble_round(stage: dict, analysis: dict, graph: CodeGraph, number: int) 
             if attempt == 2 or response.get('finish_reason') not in (None, 'stop'):
                 logger.error('第%s轮原文范围组装未通过：%s。模型回复：%r', number, exc, response)
                 raise
-            check_snapshot(analysis['snapshot'])
             logger.warning('第%s轮原文范围组装未通过校验，交给模型修正一次：%s。原回复：%r', number, exc, response)
             payload['validation_error'] = '\n'.join([str(exc), *getattr(exc, '__notes__', ())])
         else:
@@ -373,11 +433,12 @@ def _write_round(
         path = target / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(text.encode(analysis['files'][name]['encoding']))
+    root = Path(analysis['snapshot']['root'])
     for name, row in analysis['files'].items():
-        if 'content' in row:
+        if row.get('resource'):
             path = target / name
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(base64.b64decode(row['content']))
+            shutil.copy2(root / name, path)
     names = sorted({ref['filePath'] for ref in constraints['cases']})
     return [str(target / name) for name in names]
 

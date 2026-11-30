@@ -8,6 +8,7 @@ import subprocess
 import xml.etree.ElementTree as ET
 
 from localization.codegraph import CodeGraph, request_scope
+from localization.config import SDK_LANGUAGES, public_directories
 from localization.public_test_analysis import indexed_test_key
 
 from .build_config import rust_modules
@@ -19,6 +20,9 @@ TestIdentity = tuple[str, str]
 def expected_tests(language: str, cases: list[dict], original_tests: Path, graph: CodeGraph) -> set[TestIdentity]:
     """使用原文件行号读取测试标识，报告按框架的展示规则比对。"""
     modules = rust_modules(cases) if language == "Rust" else {}
+    if language in {"C++", "Java", "C#"}:
+        for directory in public_directories(original_tests):
+            graph.prepare(directory, SDK_LANGUAGES[language])
     expected = set()
     for case in cases:
         file, name, line = case["filePath"], case["name"], case["startLine"]
@@ -26,24 +30,29 @@ def expected_tests(language: str, cases: list[dict], original_tests: Path, graph
             key = file, name
         elif language == "Rust":
             key = modules[file], name
-        elif language == "C++":
-            _, node = indexed_test_key(graph, original_tests, case)
-            identity = node["testIdentity"]
-            key = identity["suite"], identity["name"]
         else:
-            original = (original_tests / file).read_text(encoding="utf-8-sig")
-            lines = original.splitlines()
-            if language == "Java":
-                package = re.search(r"(?m)^\s*package\s+([\w.]+)\s*;", original)
-                classname = Path(file).stem
-                key = (f"{package[1]}.{classname}" if package else classname), name
+            origin, indexed_key = indexed_test_key(graph, original_tests, case)
+            if language == "C++":
+                identity = indexed_key["testIdentity"]
+                key = identity["suite"], identity["name"]
             else:
-                prefix = "\n".join(lines[:line])
-                namespaces = re.findall(r"(?m)^\s*namespace\s+([\w.]+)\s*[;{]", prefix)
-                classes = re.findall(r"\bclass\s+(\w+)", prefix)
-                if not classes:
-                    raise ValueError(f"无法从原公测识别 .NET 测试类：{file}:{line}")
-                key = ".".join([*namespaces, classes[-1]]), name
+                node = graph.content(origin, node=indexed_key)["node"]
+                qualified = (node.get("qualifiedName") or "").rsplit("::", 1)[0]
+                if not qualified:
+                    raise ValueError(f"上游未返回测试类的完整限定名：{file}:{line}")
+                if language == "Java":
+                    original = (original_tests / file).read_text(encoding="utf-8-sig")
+                    package = re.search(r"(?m)^\s*package\s+([\w.]+)\s*;", original)
+                    pkg_parts = package[1].split(".") if package else []
+                    parts = qualified.split("::")
+                    if pkg_parts and parts[:len(pkg_parts)] == pkg_parts:
+                        class_name = "$".join(parts[len(pkg_parts):])
+                        owner = f"{package[1]}.{class_name}"
+                    else:
+                        owner = "$".join(parts)
+                    key = owner, name
+                else:
+                    key = qualified.replace("::", "."), name
         if key in expected:
             raise ValueError(f"测试报告无法区分同名累计用例：{file}:{line} {key}")
         expected.add(key)

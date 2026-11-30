@@ -13,6 +13,8 @@ from .system_prompt import build_translation_messages
 from .target_project import PublishedTranslation
 
 
+MAX_RESOURCE_TEXT_BYTES = 16_384
+
 # 输出范围与对应的测试构建配置一致。Python 模块可以位于根目录或包目录。
 SOURCE_LAYOUTS = {
     "Python": {".": {".py"}},
@@ -68,7 +70,7 @@ def test_texts(
         raw = path.read_bytes()
         if path.suffix.lower() in source_extensions or name in case_paths:
             texts[name] = SourceText(raw, language == "Python" and path.suffix == ".py").text
-        elif b"\0" not in raw:
+        elif b"\0" not in raw and len(raw) <= MAX_RESOURCE_TEXT_BYTES:
             try:
                 texts[name] = raw.decode("utf-8")
             except UnicodeDecodeError:
@@ -180,13 +182,9 @@ def translate_batch(
     reference_entries = [key for key in batch["source_functions"]
                          if symbol_identity(key) in previous.implemented]
 
-    associations = {name: sorted(paths) for name, paths in previous.source_to_target.items()
-                    if name in source_paths}
-    related_paths = {name for paths in associations.values() for name in paths}
-    related_paths.update(symbol["filePath"] for row in target_dependencies
-                         for symbol in row["dependencies"])
+    associations = {name: sorted(paths) for name, paths in sorted(previous.source_to_target.items())}
     target_files = {name: SourceText((project / name).read_bytes(), target_language == "Python").text
-                    for name in sorted(related_paths)}
+                    for name in sorted(previous.files)}
     context = {
         "repository": batch["repository"],
         "batch": batch["batch"],
@@ -225,8 +223,9 @@ def translate_batch(
             json.dumps(response, ensure_ascii=False, indent=2), encoding="utf-8")
         return response
 
+    allowed_sources = source_paths | set(previous.source_to_target)
     def validate(response: dict) -> tuple[dict[Path, bytes], dict[str, list[str]], list[dict]]:
-        return validated_files(response, project, target_language, batch["batch"], source_paths, entries,
+        return validated_files(response, project, target_language, batch["batch"], allowed_sources, entries,
                                target_files, previous.files)
 
     (files, relationships, implemented), _ = request_with_format_repair(messages, validate, "翻译", send=send)

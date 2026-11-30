@@ -12,7 +12,6 @@ from localization.config import load_config, pair_name, public_directories, repo
 from localization.llm import load_model_settings
 
 from .build_config import infer_rust_library, prepare_target_test_config
-from .localization_step import localize_batch
 from .target_dependencies import find_target_dependencies
 from .target_project import PublishedTranslation, prepare_candidate, publish_project
 from .target_verification import run_target_tests
@@ -110,7 +109,14 @@ def run_repository(config: dict) -> dict:
 
             phase = "本批映射和源码获取"
             cumulative_cases.extend(new_cases)
-            located = localize_batch(locator, repo_name, number, new_cases)
+            functions = locator.map_tests(repo_name, {number: new_cases})[number]
+            if functions:
+                ranges = locator.extract_source(repo_name, functions)
+                if not ranges.get("entry_units"):
+                    raise ValueError(f"{repo_name} 第 {number} 批源码获取未返回入口范围")
+                located = {"source_functions": functions, "source_ranges": ranges}
+            else:
+                located = None
             if located is None:
                 if summary["last_passed_batch"] is None:
                     raise ValueError(f"{repo_name} 第 {number} 批映射未返回源函数，尚无已通过的译文")

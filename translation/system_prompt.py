@@ -14,6 +14,7 @@ INPUT AND EVIDENCE
 IMPLEMENTATION PROTOCOL
 1. Establish the target API from the tests before writing code. Preserve names, import paths, packages or namespaces, visibility, signatures, data shapes, and the error behavior the tests exercise.
 2. Trace the selected behavior in the source. Preserve its input validation, state transitions, return values, error paths, and boundary conditions when relevant to this batch. Include internal functions, types, or constants required by the cumulative public tests and their implementation dependencies. A source block may include an entire class or other adjacent definitions. Leave methods, classes, and features unrelated to the supplied public tests out of the translation. Apply this boundary in every batch, including the final batch.
+   Determine return types from both source return semantics and target test assertions. Use native Boolean types (such as bool or boolean) for true/false outcomes; use optional or nullable wrappers only when value absence has distinct behavior in the source or target contract, and verify both true and false assertions (especially where the test framework converts values to Boolean implicitly).
 3. Use production_layout and the exact build files below to choose paths and check that each file can be imported or compiled. Use the target-language standard library and only the external dependencies declared in the supplied build files. Keep the tests, resources, test harness, and build configuration intact.
 4. Review every selected case against the proposed files, including parameterized cases and required imports. Provide complete implementations without placeholders, hard-coded test expectations, or fabricated dependencies. If the supplied evidence cannot support an implementation required to build or run this batch, identify the unresolved requirement in missing.
 
@@ -28,7 +29,7 @@ Return the JSON object alone. Omit Markdown fences and explanatory text. In file
 
 
 LATER_BATCH_PROMPT = """INCREMENTAL UPDATE
-- target_files contains complete originals of the only existing business files you may update. Use them to preserve already working behavior and reuse existing packages and types. existing_paths lists all prior business paths. A listed file whose original is absent is read-only.
+- target_files contains complete originals of all previously passed business files. You may update any of them when needed (for example, registering new modules or exports) and must return the full updated content while preserving all working behavior from earlier batches. Public tests and build files remain read-only.
 - source_to_target gives known file associations from passed batches. Prefer continuing an existing file when it already hosts the relevant class or behavior. If you update a file, preserve earlier behavior and return its full content. Keep files at their existing paths.
 - target_dependencies gives calls from the new public tests to previously delivered target symbols. An empty dependencies list means no existing edge was confirmed by the index. Use the cumulative public tests and source_blocks to understand behavior still required.
 - If the previously delivered implementation already satisfies the current batch, a response with empty files and missing is valid. Report valid associations for any newly confirmed source entries. The cumulative public tests will still run.
@@ -38,7 +39,7 @@ LANGUAGE_GUIDANCE = {
     "Python": "Resolve package imports as pytest will. Match the module names and object names used by the tests.",
     "Java": "Match Maven source roots, package declarations, and public type names to the tests.",
     "C#": "Match namespaces, access modifiers, and method signatures. Place implementation .cs files under src.",
-    "C++": "Keep headers and implementations consistent. Check include paths, namespace, signatures, and linkage.",
+    "C++": "Keep headers and implementations consistent. Check include paths, namespace, signatures, linkage, and do not define a global main() that conflicts with GTest::gtest_main.",
     "Rust": "Use the crate name from Cargo.toml. Expose the required types, functions, and modules from the library.",
 }
 

@@ -29,7 +29,10 @@ class _SourceLookup:
 
     def source(self, file: str) -> str:
         if file not in self.sources:
-            self.sources[file] = checked_file(self.graph, self.root, file)
+            path = (self.root / file).resolve(strict=True)
+            if not path.is_file() or not path.is_relative_to(self.root):
+                raise ValueError('上游源码文件越界：' + file)
+            self.sources[file] = path.read_bytes().decode('utf-8-sig')
         return self.sources[file]
 
     def statements(self, file: str) -> list[list[tokenize.TokenInfo]]:
@@ -154,9 +157,6 @@ def extract_source(service: "Localization", project: dict, functions: list[dict]
             and span['endLine'] <= entry['endLine'] for entry in entry_ranges.values())],
         key=lambda r: (r['filePath'], r['startLine']))
     result['dependencies']['external'] = list({tuple(row.items()): row for row in result['dependencies']['external']}.values())
-    for file, original in lookup.sources.items():
-        if checked_file(graph, root, file) != original:
-            raise ValueError('SOURCE_CHANGED：依赖遍历期间文件变化：' + file)
     check_snapshot(inventory['snapshot'])
     return result
 
@@ -288,12 +288,4 @@ def source_ranges(
     return spans
 
 
-def checked_file(graph: CodeGraph, root: Path, file: str) -> str:
-    path = (root / file).resolve(strict=True)
-    if not path.is_file() or not path.is_relative_to(root):
-        raise ValueError('上游源码文件越界：' + file)
-    returned = graph.content(root, file=file)['source']
-    original = path.read_bytes().decode('utf-8-sig')
-    if original != returned.lstrip('\ufeff'):
-        raise ValueError('SOURCE_CHANGED：上游文件原文不一致：' + file)
-    return original
+

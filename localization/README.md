@@ -242,7 +242,7 @@ Localization.plan_tests(translation_pair, repository_name)
 ```json
 {
   "public_tests/test_service.py": [
-    {"line": 1, "bindings": ["BasicService"]},
+    [1, 1],
     [3, 6]
   ]
 }
@@ -304,7 +304,7 @@ Localization.assemble_tests(...)
 
 路径相对于 `source_project`，行号从1开始且包含结束行，跨文件实现及必要导入可能对应多个片段，调用方按范围读取原文
 
-三元key按名称、文件和开始行精确定位。参数错误、入口缺失、歧义及预期提取失败会记录原因并返回 `{}`，调用方须检查空结果
+三元key按名称、文件和开始行精确定位。参数错误、入口缺失、歧义及预期提取失败会抛出明确异常
 
 ```text
 Localization.extract_source(...)
@@ -319,10 +319,10 @@ Localization.extract_source(...)
        │    → source_dependencies.collect_file_dependencies(...) / collect_python_dependencies(...)
        │      从文件原文补齐依赖、导入和初始化
        │    → 将已确认的依赖加入队列
-       └─ 汇总并去重源码范围，经 checked_file(...) 和 check_snapshot(...) 核验后返回
+       └─ 汇总并去重源码范围，经 check_snapshot(...) 核验后返回
 ```
 
-本地通过上游 HTTP 读取节点、所属类、源码及依赖。类源码还查询 `getTypeContext()`，补充已确认的基类、绑定和类型初始化依赖。普通源码单元使用节点坐标，C# partial 和 C++ 类外实现按 `getContent()` 的合并原文恢复各片段位置。依赖完整性取决于上游索引覆盖，合并片段无法唯一定位时记录失败并返回空字典
+本地通过上游 HTTP 读取节点、所属类、源码及依赖。类源码还查询 `getTypeContext()`，补充已确认的基类、绑定和类型初始化依赖。普通源码单元使用节点坐标，C# partial 和 C++ 类外实现按 `getContent()` 的合并原文恢复各片段位置。依赖完整性取决于上游索引覆盖，合并片段无法唯一定位时抛出明确异常
 
 ## 文件结构
 
@@ -351,7 +351,6 @@ localization/
 ```text
 translation/
 ├─ main.py                 仓库工作区、批次编排和运行摘要
-├─ localization_step.py    调用定位接口，整理批次测试和源代码范围
 ├─ target_project.py       准备候选工程、发布通过的批次、记录已交付内容
 ├─ build_config.py         生成每批构建配置和测试入口
 ├─ target_dependencies.py  定位公测引用的已交付目标侧业务符号

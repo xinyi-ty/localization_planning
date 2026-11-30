@@ -30,6 +30,15 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 CHUNK_OVERLAP = 256
 SOURCE_TEST_LIMIT = 3
+SYMBOL_BONUS_LIMIT = 2
+COMMON_SYMBOLS = {
+    'test', 'assert', 'true', 'false', 'none', 'null', 'self', 'this', 'super',
+    'class', 'struct', 'interface', 'public', 'private', 'protected', 'static', 'void',
+    'return', 'import', 'from', 'using', 'include', 'string', 'str', 'int', 'bool',
+    'float', 'list', 'dict', 'set', 'map', 'vec', 'option', 'result', 'error',
+    'exception', 'value', 'object', 'args', 'kwargs', 'expected', 'actual',
+    'run', 'get', 'set', 'new', 'init', 'main', 'setup', 'teardown',
+}
 
 
 class JinaEmbeddings:
@@ -88,8 +97,22 @@ def test_context(analysis: dict, case: dict, graph: CodeGraph) -> str:
     units = {unit_identity(unit): unit for unit in analysis['units']}
     selected = required_units(analysis, [case['case']], graph)
     file = case['case']['filePath']
-    selected.update(unit_identity(unit) for unit in analysis['units']
-                    if unit['filePath'] == file and unit['kind'] != 'test')
+    same_file_helpers = [unit for unit in analysis['units']
+                         if unit['filePath'] == file and unit['kind'] != 'test']
+    # 仅补充被当前用例或已选辅助函数通过标识符或注解字符串引用的同文件辅助定义。
+    added = True
+    while added:
+        added = False
+        referenced = {
+            token
+            for uid in selected
+            for token in re.findall(r'\b[A-Za-z_]\w*\b', units[uid]['source'])
+        }
+        for helper in same_file_helpers:
+            uid = unit_identity(helper)
+            if uid not in selected and helper['name'] in referenced:
+                selected.update(required_units(analysis, [], graph, extra_units={uid}))
+                added = True
     sections = [f"Test case: {test_label(case)}\n{units[unit_identity(case['unit'])]['source']}"]
     for identity in sorted(selected - {unit_identity(case['unit'])}):
         unit = units[identity]
@@ -119,6 +142,85 @@ def rank_candidates(
     ordered = sorted(scores, key=lambda i: (-scores[i], functions[i]['key']['filePath'],
                                            functions[i]['key']['startLine'], functions[i]['key']['name']))
     return [{**functions[i]['key'], 'score': round(scores[i], 6)} for i in ordered[:top_k]]
+
+
+def _canonical_symbol(name: str) -> str:
+    """将跨语言标识符归一化为小写字母数字串，兼容蛇形与驼峰命名。"""
+    return re.sub(r'[^a-z0-9]+', '', name.lower())
+
+
+def _query_symbols(context: str) -> set[str]:
+    """从目标公测上下文提取非通用标识符，用于补充召回候选。"""
+    symbols: set[str] = set()
+    for token in re.findall(r'\b[A-Za-z_]\w*\b', context):
+        canonical = _canonical_symbol(token)
+        if len(canonical) >= 3 and canonical not in COMMON_SYMBOLS:
+            symbols.add(canonical)
+    return symbols
+
+
+def _rank_with_symbol_bonus(
+    query_vectors: torch.Tensor, documents: dict, functions: list[dict],
+    query_symbols: set[str], entry_symbols: dict[int, set[str]],
+) -> list[dict]:
+    """保留向量前 top_k，并按目标公测符号名命中补充少量高相关候选。"""
+    similarities = (query_vectors @ documents['vectors'].T).amax(dim=0)
+    scores: dict[int, float] = {}
+    for score, owner in zip(similarities.tolist(), documents['owners']):
+        scores[owner] = max(scores.get(owner, -1.0), score)
+    ordered = sorted(scores, key=lambda i: (-scores[i], functions[i]['key']['filePath'],
+                                           functions[i]['key']['startLine'], functions[i]['key']['name']))
+    selected = ordered[:SOURCE_TEST_LIMIT]
+    if query_symbols:
+        picked = set(selected)
+        bonus = [i for i in ordered[SOURCE_TEST_LIMIT:]
+                 if i not in picked and (entry_symbols.get(i, set()) & query_symbols)]
+        selected.extend(bonus[:SYMBOL_BONUS_LIMIT])
+    return [{**functions[i]['key'], 'score': round(scores[i], 6)} for i in selected]
+
+
+def _is_constructor_member(item: dict, type_name: str, language: str) -> bool:
+    key = item['key']
+    if language == 'Python':
+        return key['name'] == '__init__'
+    return item['node'].get('kind') == 'constructor' or key['name'] == type_name
+
+
+def _type_constructors(
+    type_key: dict, graph: CodeGraph, root: Path, language: str,
+    records: dict[IndexIdentity, dict], test_files: set[str],
+) -> tuple[list[dict], list[dict]]:
+    """从实例化类型解析项目内构造器（含无显式定义时的基类构造器）。"""
+    path = PurePosixPath(type_key['filePath'])
+    if path.as_posix() in test_files or is_test_file(path):
+        return [], []
+    context = graph.type_context(root, type_key)
+    direct = [
+        records[index_identity(item['key'])]
+        for item in context['members']
+        if _is_constructor_member(item, type_key['name'], language)
+        and index_identity(item['key']) in records
+    ]
+    if direct:
+        return direct, []
+    for base in context['bases']:
+        if base['node']['kind'] not in {'class', 'struct', 'interface'}:
+            continue
+        base_key = base['key']
+        base_path = PurePosixPath(base_key['filePath'])
+        if base_path.as_posix() in test_files or is_test_file(base_path):
+            continue
+        base_context = graph.type_context(root, base_key)
+        inherited = [
+            records[index_identity(item['key'])]
+            for item in base_context['members']
+            if _is_constructor_member(item, base_key['name'], language)
+            and index_identity(item['key']) in records
+        ]
+        if inherited:
+            evidence = [{'kind': 'base_member', 'source': symbol_key(type_key), 'target': symbol_key(base_key)}]
+            return inherited, evidence
+    return [], []
 
 
 def is_test_file(file):
@@ -211,6 +313,10 @@ def source_business_calls(
             evidence.extend(call_evidence(record['key'], response))
             pending.extend(records[key] for target in response['functions']
                            if (key := index_identity(target)) in records)
+            for target in response['instantiates']:
+                ctors, relations = _type_constructors(target, graph, root, language, records, test_files)
+                pending.extend(ctors)
+                evidence.extend(relations)
             if language == 'Python':
                 for candidate, relations in python_instance_members(record, graph, root, records):
                     pending.append(candidate)
@@ -336,20 +442,34 @@ def map_tests(
     public_counts = Counter(symbol_identity(record['key']) for record in records.values())
     test_files = {record['key']['filePath'] for record in originals}
     root = Path(inventory['root'])
-    if service._embedding_model is None:
-        settings = service.config['mapping']
-        service._embedding_model = JinaEmbeddings(settings['model_path'], settings=settings)
-    encoder = service._embedding_model
-    test_documents = encoder.encode([record['source'] for record in originals], query=False)
-    if service.source == 'Python':
-        records.update(python_test_review_sources(root, service.graph, originals))
-    queries = [test_context(analysis, cases[identity], service.graph) for identity in identities]
-    encoded_queries = encoder.encode(queries, query=True)
-    query_indices = {identity: index for index, identity in enumerate(identities)}
 
     @cache
     def business_functions(key: IndexIdentity) -> tuple[list[dict], list[dict]]:
         return source_business_calls(records[key], service.graph, root, service.source, records, test_files)
+
+    # 存在有业务入口的原测试时过滤空候选，避免挤占向量召回名额；全为空时保留原清单以维持完整快照核验。
+    with_entries = [record for record in originals if business_functions(index_identity(record['key']))[0]]
+    usable = with_entries or originals
+
+    if service._embedding_model is None:
+        settings = service.config['mapping']
+        service._embedding_model = JinaEmbeddings(settings['model_path'], settings=settings)
+    encoder = service._embedding_model
+    test_documents = encoder.encode([record['source'] for record in usable], query=False)
+    if service.source == 'Python':
+        records.update(python_test_review_sources(root, service.graph, usable))
+    queries = [test_context(analysis, cases[identity], service.graph) for identity in identities]
+    encoded_queries = encoder.encode(queries, query=True)
+    query_indices = {identity: index for index, identity in enumerate(identities)}
+    entry_symbols = {
+        index: {
+            canonical
+            for entry in business_functions(index_identity(record['key']))[0]
+            if len(canonical := _canonical_symbol(entry['key']['name'])) >= 3
+            and canonical not in COMMON_SYMBOLS
+        }
+        for index, record in enumerate(usable)
+    }
 
     mapped = {}
     for batch_no, batch_refs in batches.items():
@@ -359,7 +479,9 @@ def map_tests(
             vectors = encoded_queries['vectors'][
                 [i for i, owner in enumerate(encoded_queries['owners']) if owner == index]
             ]
-            shortlist = rank_candidates(vectors, test_documents, originals, top_k=SOURCE_TEST_LIMIT)
+            shortlist = _rank_with_symbol_bonus(
+                vectors, test_documents, usable, _query_symbols(queries[index]), entry_symbols,
+            )
             check_snapshot(analysis['snapshot'])
             check_snapshot(inventory['snapshot'])
             matches = _map_case(

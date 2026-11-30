@@ -1,11 +1,10 @@
 """对外提供分批、组装、测试映射和源码获取。"""
 from collections.abc import Iterable, Iterator
 from copy import deepcopy
-import logging
 from pathlib import Path
 
 from .assembly import assemble_tests, iter_assembled_tests
-from .codegraph import CodeGraph, GraphError, request_scope, symbol_key, symbol_identity
+from .codegraph import CodeGraph, request_scope, symbol_key, symbol_identity
 from .config import language, pair_name, repository, public_directories
 from .mapping import map_tests
 from .source_extract import extract_source, analyze_source
@@ -99,18 +98,11 @@ class Localization:
 
     @request_scope
     def extract_source(self, repository_name: str, functions: list[dict]) -> dict:
-        """源码获取接口，返回入口源码范围和项目内外依赖。预期提取失败时记录原因并返回空字典。"""
-        try:
-            if not isinstance(functions, list) or not functions:
-                raise ValueError('functions须为非空列表')
-            normalized = {}
-            for function in functions:
-                key = symbol_key(function)
-                normalized[symbol_identity(key)] = key
-            return extract_source(self, self._project(repository_name), list(normalized.values()))
-        except (ValueError, OSError, GraphError) as exc:
-            logging.getLogger(__name__).error('源码提取失败 repo=%s entries=%s [%s]：%s',
-                repository_name, functions, getattr(exc, 'code', type(exc).__name__), exc)
-            if isinstance(exc, GraphError) and exc.details.get('candidates'):
-                logging.getLogger(__name__).error('上游歧义候选：%s', exc.details['candidates'])
-            return {}
+        """源码获取接口，返回入口源码范围和项目内外依赖。"""
+        if not isinstance(functions, list) or not functions:
+            raise ValueError('functions须为非空列表')
+        normalized = {}
+        for function in functions:
+            key = symbol_key(function)
+            normalized[symbol_identity(key)] = key
+        return extract_source(self, self._project(repository_name), list(normalized.values()))

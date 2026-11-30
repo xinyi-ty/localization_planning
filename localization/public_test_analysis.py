@@ -1,5 +1,4 @@
 """识别公测用例和源码范围，按需查询辅助代码的调用关系。"""
-import base64
 from collections import defaultdict
 from collections.abc import Iterable
 import os
@@ -8,7 +7,7 @@ import re
 
 from .codegraph import CodeGraph, SymbolIdentity, rebase_key, symbol_identity, symbol_key
 from .config import SDK_LANGUAGES, public_directories, language as normalize_language
-from .file_context import SourceText, public_bundle, source_snapshot, check_snapshot, snapshot_roots
+from .file_context import SourceText, create_snapshot, check_snapshot, snapshot_roots
 
 
 EXTENSIONS = {'python': ('.py', '.pyi'), 'java': ('.java',), 'csharp': ('.cs',),
@@ -30,9 +29,11 @@ def unit_identity(unit):
 
 
 def _declaration_start(lines, node, language):
-    """沿节点前的单行框架标记扩展位置，复杂声明保留给模型复核。"""
+    """为上游未纳入节点范围的 Python 装饰器与 Rust 属性宏扩展起始行。"""
     start = node['startLine'] - 1
-    marker = '@' if language in {'Python', 'Java'} else '[' if language == 'C#' else '#['
+    if language not in {'Python', 'Rust'}:
+        return start
+    marker = '@' if language == 'Python' else '#['
     while start > 0 and lines[start - 1].lstrip().startswith(marker) and not any(
             char in lines[start - 1] for char in '{};'):
         start -= 1
@@ -42,7 +43,9 @@ def _declaration_start(lines, node, language):
 def is_test(node, source, file, language):
     name = node['name']
     if language == 'Python':
-        return bool(re.fullmatch(r'(?:test_.*|.*_test)\.py', Path(file).name)) and name.startswith('test') and not re.search(r'@\w*\.?fixture\b', source)
+        file_path = Path(file)
+        return (file_path.name != 'conftest.py' and file_path.suffix in {'.py', '.pyi'}
+                and name.startswith('test') and not re.search(r'@\w*\.?fixture\b', source))
     if language == 'Java':
         return bool(re.search(r'@(?:[\w.]+\.)?(?:Test|ParameterizedTest|RepeatedTest|TestFactory|TestTemplate)\b', source))
     if language == 'C#':
@@ -142,22 +145,17 @@ def analyze_tests(
     root = next((p for p in [root, *root.parents] if p.name == 'target_project'), root)
 
     extensions = EXTENSIONS[SDK_LANGUAGES[name]]
-    bundle = public_bundle(root, directories)
+    snapshot = create_snapshot(root, directories)
     files = {}
-    for file in bundle.files:
-        row = {}
-        if file.relative_path.endswith(extensions):
-            source = SourceText(file.content_bytes, name == 'Python')
-            row.update(source=source.text, encoding=source.encoding)
+    for relative_path in snapshot['files']:
+        if relative_path.endswith(extensions):
+            source = SourceText((root / relative_path).read_bytes(), name == 'Python')
+            files[relative_path] = {'source': source.text, 'encoding': source.encoding}
         else:
-            row['content'] = base64.b64encode(file.content_bytes).decode('ascii')
-        files[file.relative_path] = row
+            files[relative_path] = {'resource': True}
 
     units, rows = _collect_test_nodes(directories, root, files, name, graph)
-    snapshot = {**source_snapshot(bundle), 'roots': [p.relative_to(root).as_posix() for p in directories]}
-    result = {'language': name, 'cases': rows, 'units': units, 'files': files, 'snapshot': snapshot}
-    check_snapshot(snapshot)
-    return result
+    return {'language': name, 'cases': rows, 'units': units, 'files': files, 'snapshot': snapshot}
 
 
 def indexed_test_key(graph: CodeGraph, project: Path, case: dict) -> tuple[Path, dict]:

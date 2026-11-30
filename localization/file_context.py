@@ -1,7 +1,6 @@
 """共享原文件读取、编码和快照，保证各阶段使用同一份原文。"""
 from __future__ import annotations
 
-from dataclasses import dataclass
 import hashlib
 import io
 from pathlib import Path
@@ -11,21 +10,6 @@ import tokenize
 from .config import files_under
 
 
-@dataclass(frozen=True)
-class PublicFile:
-    relative_path: str
-    content_bytes: bytes
-    sha256: str
-
-
-@dataclass(frozen=True)
-class PublicBundle:
-    """一次读取的公测文件及资源，后续分析和组装共用这份快照。"""
-
-    root: Path
-    files: tuple[PublicFile, ...]
-
-
 class SourceText:
     """解码原文并保留原编码，供提示词读取和组装写回复用。"""
 
@@ -33,25 +17,6 @@ class SourceText:
         # Python编码声明与UTF-8 BOM会影响解码和字节位置，统一在此处理。
         self.encoding = tokenize.detect_encoding(io.BytesIO(raw).readline)[0] if python else 'utf-8'
         self.text = raw.decode(self.encoding)
-
-
-def public_bundle(root, roots):
-    root = Path(root).resolve(strict=True)
-    roots = [Path(p).resolve(strict=True) for p in roots]
-    if not roots or any(not p.is_dir() or not p.is_relative_to(root) for p in roots):
-        raise ValueError('公测目录不存在或越界')
-    files = {}
-    for public in roots:
-        for path in files_under(public):
-            raw = path.read_bytes()
-            name = path.relative_to(root).as_posix()
-            files[name] = PublicFile(name, raw, hashlib.sha256(raw).hexdigest())
-    values = tuple(files[k] for k in sorted(files))
-    return PublicBundle(root, values)
-
-
-def source_snapshot(bundle):
-    return {'root': str(bundle.root), 'files': {f.relative_path: f.sha256 for f in bundle.files}}
 
 
 def create_snapshot(root, roots):
@@ -106,8 +71,31 @@ def python_statements(text):
     return result
 
 
-def code_text(source, language):
-    """屏蔽注释和字符串但保留行号，供候选名称过滤与上游key检索使用。"""
-    strings = r'"""[\s\S]*?"""|\x27\x27\x27[\s\S]*?\x27\x27\x27|"(?:\\.|[^"\\])*"|\x27(?:\\.|[^\x27\\])*\x27'
-    comments = r'\#[^\n]*' if language == 'Python' else r'//[^\n]*|/\*[\s\S]*?\*/'
-    return re.sub(strings + '|' + comments, lambda match: re.sub(r'[^\n]', ' ', match[0]), source)
+_CODE_MASKS = {
+    'Python': (
+        r'(?:[rRbBuUfF]{0,2})(?:"""[\s\S]*?"""|\x27\x27\x27[\s\S]*?\x27\x27\x27'
+        r'|"(?:\\.|[^"\\\n])*"|\x27(?:\\.|[^\x27\\\n])*\x27)|\#[^\n]*'
+    ),
+    'Rust': (
+        r'/\*[\s\S]*?\*/|//[^\n]*|b?r(#*)"[\s\S]*?"\1'
+        r'|b?"(?:\\.|[^"\\])*"|b?\x27(?:\\[^\x27\n]+|[^\x27\\\n])\x27'
+    ),
+    'C++': (
+        r'/\*[\s\S]*?\*/|//[^\n]*|R"([^(]*)\([\s\S]*?\)\1"'
+        r'|"(?:\\.|[^"\\\n])*"|(?<![0-9A-Za-z_])\x27(?:\\[^\x27\n]+|[^\x27\\\n])\x27'
+    ),
+    'C#': (
+        r'/\*[\s\S]*?\*/|//[^\n]*|@"(?:""|[^"])*"'
+        r'|"(?:\\.|[^"\\\n])*"|\x27(?:\\.|[^\x27\\\n])*\x27'
+    ),
+    'Java': (
+        r'/\*[\s\S]*?\*/|//[^\n]*|"""[\s\S]*?"""'
+        r'|"(?:\\.|[^"\\\n])*"|\x27(?:\\.|[^\x27\\\n])*\x27'
+    ),
+}
+
+
+def code_text(source: str, language: str) -> str:
+    """按语言屏蔽注释和字符串但保留行号，避免单引号规则误吞 Rust 生命周期或 C++ 数字分隔符。"""
+    pattern = _CODE_MASKS.get(language, _CODE_MASKS['Java'])
+    return re.sub(pattern, lambda match: re.sub(r'[^\n]', ' ', match[0]), source)
