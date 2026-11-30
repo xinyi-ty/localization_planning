@@ -9,6 +9,12 @@ from localization.file_context import code_text
 
 DEFAULT_RUST_LIBRARY = 'translation_target'
 PYTHON_TEST_REQUIREMENTS = "pytest==9.2.0\n"
+RUST_PRELOADED_DEPS = {
+    'serde': '{ version = "1", features = ["derive"] }',
+    'serde_json': '"1"',
+    'tempfile': '"3"',
+    'regex': '"1"',
+}
 
 
 # 默认配置是工作区和系统提示词共用的原文。
@@ -31,6 +37,18 @@ addopts = -q -p no:cacheprovider
       <groupId>org.junit.jupiter</groupId>
       <artifactId>junit-jupiter</artifactId>
       <version>5.10.2</version>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.assertj</groupId>
+      <artifactId>assertj-core</artifactId>
+      <version>3.25.3</version>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.mockito</groupId>
+      <artifactId>mockito-core</artifactId>
+      <version>5.11.0</version>
       <scope>test</scope>
     </dependency>
   </dependencies>
@@ -125,7 +143,7 @@ def infer_rust_library(repository: str, test_roots: list[Path]) -> str:
         re.sub(r'[^a-z0-9]+', '_', name.lower()).strip('_')
         for name in (repository, repository.split('_', 1)[-1], DEFAULT_RUST_LIBRARY)
     }
-    builtin_names = {'std', 'core', 'alloc', 'crate', 'self', 'super', 'test'}
+    builtin_names = {'std', 'core', 'alloc', 'crate', 'self', 'super', 'test', *RUST_PRELOADED_DEPS}
     matches = {
         name for name in imports.keys() - local_modules - builtin_names
         if re.sub(r'_(?:rs|rust)$', '', name.lower()) in repo_names or name.lower() in repo_names
@@ -151,6 +169,13 @@ def prepare_target_test_config(
         for name in modules:
             if not (project / name).is_file():
                 raise ValueError(f'Rust 公测入口文件不在本批产物中：{name}')
+        used_deps: set[str] = set()
+        for name in modules:
+            source_text = code_text((project / name).read_text(encoding='utf-8'), 'Rust')
+            used_deps.update(dep for dep in RUST_PRELOADED_DEPS if re.search(rf'\b{dep}\b', source_text))
+        if used_deps:
+            deps_block = '\n'.join(f'{dep} = {RUST_PRELOADED_DEPS[dep]}' for dep in sorted(used_deps))
+            files[filename] += f'\n[dependencies]\n{deps_block}\n'
         files['tests/public_batch.rs'] = ''.join(
             f'#[path = {json.dumps(Path(name).relative_to("tests").as_posix())}]\nmod {module};\n'
             for name, module in modules.items()

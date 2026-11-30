@@ -24,12 +24,12 @@ case "$language" in
         run "保存公测报告" cp .public-results.xml /test_logs/
         ;;
     Java)
-        run "编译" mvn -B -ntp test-compile
-        run "公测执行" mvn -B -ntp surefire:test
+        run "编译" mvn -B -o -ntp test-compile
+        run "公测执行" mvn -B -o -ntp surefire:test
         run "保存公测报告" cp --parents target/surefire-reports/TEST-*.xml /test_logs/
         ;;
     'C#')
-        run "编译" dotnet build TargetTests.csproj
+        run "编译" dotnet build TargetTests.csproj --source /root/.nuget/packages
         run "公测执行" dotnet test TargetTests.csproj --no-build \
             --logger 'trx;LogFileName=results.trx' --results-directory .public-results
         run "保存公测报告" cp --parents .public-results/results.trx /test_logs/
