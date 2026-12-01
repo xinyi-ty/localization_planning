@@ -81,12 +81,12 @@ def test_texts(
 
 def validated_files(
     response: dict, project: Path, language: str, number: int,
-    source_paths: set[str], entries: list[dict], target_files: dict[str, str], business_files: set[str],
-) -> tuple[dict[Path, bytes], dict[str, list[str]], list[dict]]:
-    """检查完整回复、文件范围及关联，再交给写入阶段。"""
+    entries: list[dict], target_files: dict[str, str],
+) -> tuple[dict[Path, bytes], list[dict]]:
+    """检查完整回复与文件写入范围，再交给写入阶段。"""
     payload = json_response(response)
-    if set(payload) != {"files", "missing", "source_to_target", "implemented"}:
-        raise ReplyFormatError("翻译回复须且仅含 files、missing、source_to_target 和 implemented")
+    if set(payload) != {"files", "missing", "implemented"}:
+        raise ReplyFormatError("翻译回复须且仅含 files、missing 和 implemented")
     missing, files = payload["missing"], payload["files"]
     if not isinstance(missing, list) or any(not isinstance(v, str) or not v.strip() for v in missing):
         raise ReplyFormatError("missing 必须是非空字符串组成的列表或空列表")
@@ -102,13 +102,16 @@ def validated_files(
         if re.fullmatch(r"```[^\r\n]*\r?\n.*?\r?\n[ \t]*```", source.strip(), re.DOTALL):
             raise ReplyFormatError(f"业务源码含 Markdown 围栏：{name!r}")
         path = PurePosixPath(name)
-        allowed = any(path.is_relative_to(root) and path.suffix in suffixes
-                      for root, suffixes in SOURCE_LAYOUTS[language].items())
-        if (not allowed or path.is_absolute() or path.as_posix() != name
+        if (path.is_absolute() or path.as_posix() != name
                 or any(part.startswith(".") for part in path.parts)
                 or any(char in name for char in "\\:\0")
-                or {"public_test", "public_tests", "tests"}.intersection(path.parts[:-1])):
+                or path.parts[0] in {"public_test", "public_tests", "tests"}):
             raise ValueError(f"业务源码路径不符合 {language} 工程布局：{name!r}")
+        if not any(path.is_relative_to(root) and path.suffix in suffixes
+                   for root, suffixes in SOURCE_LAYOUTS[language].items()):
+            raise ReplyFormatError(
+                f"业务源码路径不符合 {language} 工程布局，须位于 {sorted(SOURCE_LAYOUTS[language])} 下：{name!r}"
+            )
         target = project / path
         if (not target.resolve().is_relative_to(project)
                 or target.is_symlink()
@@ -118,28 +121,12 @@ def validated_files(
         # Python 包标记允许为空，首批须包含实际业务实现。
         empty_package = language == "Python" and path.name == "__init__.py"
         if not source.strip() and not empty_package:
-            raise ValueError(f"业务源码为空：{name!r}")
+            raise ReplyFormatError(f"业务源码为空：{name!r}")
         produced[target] = source.encode("utf-8")
     if number == 1 and not any(source.strip() for source in files.values()):
-        raise ValueError("首批未返回非空业务源码文件")
+        raise ReplyFormatError("首批未返回非空业务源码文件")
     if any(parent in produced for target in produced for parent in target.parents):
-        raise ValueError("模型返回的业务路径同时用作文件和目录")
-
-    relationships = payload["source_to_target"]
-    if not isinstance(relationships, dict):
-        raise ReplyFormatError("source_to_target 须为源文件路径到目标路径列表的字典")
-    if not relationships.keys() <= source_paths:
-        raise ValueError("source_to_target 包含未提供的源文件")
-    known_targets = business_files | files.keys()
-    linked = set()
-    for source, targets in relationships.items():
-        if not isinstance(targets, list) or any(not isinstance(target, str) for target in targets):
-            raise ReplyFormatError(f"目标路径须为字符串列表：{source}")
-        if not targets or not set(targets) <= known_targets or len(set(targets)) != len(targets):
-            raise ValueError(f"源文件关联的目标路径无效：{source}")
-        linked.update(targets)
-    if not files.keys() <= linked:
-        raise ValueError(f"交付文件缺少源文件关联：{sorted(files.keys() - linked)}")
+        raise ReplyFormatError("模型返回的业务路径同时用作文件和目录")
 
     implemented = payload["implemented"]
     if not isinstance(implemented, list):
@@ -154,11 +141,9 @@ def validated_files(
         key = symbol_key(item)
         identity = symbol_identity(key)
         if identity not in known_entries or identity in confirmed:
-            raise ValueError(f"已实现项不是本批待实现的唯一源函数定位键：{item}")
-        if key["filePath"] not in relationships:
-            raise ValueError(f"已实现函数缺少目标文件关联：{item}")
+            raise ReplyFormatError(f"已实现项不是本批待实现的唯一源函数定位键：{item}")
         confirmed.add(identity)
-    return produced, relationships, implemented
+    return produced, implemented
 
 
 def translate_batch(
@@ -176,13 +161,11 @@ def translate_batch(
     case_paths = {row["filePath"] for row in batch["new_cases"]}
     ranges = batch["source_ranges"]
     blocks = source_blocks(batch["source_root"], ranges, source_language)
-    source_paths = {block["filePath"] for block in blocks}
     entries = [key for key in batch["source_functions"]
                if symbol_identity(key) not in previous.implemented]
     reference_entries = [key for key in batch["source_functions"]
                          if symbol_identity(key) in previous.implemented]
 
-    associations = {name: sorted(paths) for name, paths in sorted(previous.source_to_target.items())}
     target_files = {name: SourceText((project / name).read_bytes(), target_language == "Python").text
                     for name in sorted(previous.files)}
     context = {
@@ -199,7 +182,6 @@ def translate_batch(
         "target_files": target_files,
         "target_dependencies": target_dependencies,
         "existing_paths": sorted(previous.files),
-        "source_to_target": associations,
         "production_layout": {path: sorted(suffixes) for path, suffixes in SOURCE_LAYOUTS[target_language].items()},
     }
     messages = build_translation_messages(context, build_files)
@@ -223,16 +205,14 @@ def translate_batch(
             json.dumps(response, ensure_ascii=False, indent=2), encoding="utf-8")
         return response
 
-    allowed_sources = source_paths | set(previous.source_to_target)
-    def validate(response: dict) -> tuple[dict[Path, bytes], dict[str, list[str]], list[dict]]:
-        return validated_files(response, project, target_language, batch["batch"], allowed_sources, entries,
-                               target_files, previous.files)
+    def validate(response: dict) -> tuple[dict[Path, bytes], list[dict]]:
+        return validated_files(response, project, target_language, batch["batch"], entries, target_files)
 
-    (files, relationships, implemented), _ = request_with_format_repair(messages, validate, "翻译", send=send)
+    (files, implemented), _ = request_with_format_repair(messages, validate, "翻译", send=send)
     for path, raw in files.items():
         path.parent.mkdir(parents=True, exist_ok=True)
         mode = "wb" if path.relative_to(project).as_posix() in target_files else "xb"
         with path.open(mode) as stream:
             stream.write(raw)
     return {"generated_files": [path.relative_to(project).as_posix() for path in files],
-            "source_to_target": relationships, "implemented": implemented}
+            "implemented": implemented}

@@ -145,6 +145,13 @@ def prepare_round(
         if row['case'] not in cases and fixed.get(unit['filePath'], set()).intersection(
                 range(unit['startLine'], unit['endLine'] + 1)):
             raise ValueError(f"必保范围与后批用例重叠：{row['case']}")
+    # 文件内的用例已全部进入本轮时，整文件直接纳入固定范围原样保留，避免裁剪丢失通配导入或静态代码。
+    file_cases = defaultdict(list)
+    for row in analysis['cases']:
+        file_cases[row['case']['filePath']].append(row['case'])
+    for file, all_cases in sorted(file_cases.items()):
+        if all(case in cases for case in all_cases):
+            fixed[file].update(range(1, len(analysis['files'][file]['source'].splitlines()) + 1))
     # 提示词标注行号，模型返回的范围可以定位到原文件。
     for file in files:
         file['source'] = '\n'.join(f'{i}: {line}' for i, line in enumerate(file['source'].splitlines(), 1))
@@ -181,8 +188,12 @@ def render_ranges(
             logger.info('组装回复的单区间已转为区间列表：%s %s', name, spans)
             spans = [spans]
         lines = originals[name].splitlines(keepends=True)
+        fixed_for_file = fixed_lines.get(name, ())
+        if len(fixed_for_file) == len(lines) and set(fixed_for_file) == set(range(1, len(lines) + 1)):
+            files[name] = originals[name]
+            continue
         end = 0
-        chunks = {n: lines[n - 1] for n in fixed_lines.get(name, ())}
+        chunks = {n: lines[n - 1] for n in fixed_for_file}
         for span in spans:
             if not isinstance(span, list) or len(span) != 2:
                 raise ValueError(f'{name} 的保留范围须为 [起始行, 结束行]')
@@ -245,20 +256,37 @@ def _rust_use_bindings(line: str) -> list[str]:
     return [extern.group(2) or extern.group(1)] if extern else []
 
 
+def _is_wildcard_import(line: str, language: str) -> bool:
+    if language == 'Java':
+        return bool(re.fullmatch(r'import[ \t]+(?:static[ \t]+)?(?:\w+\.)+\*[ \t]*;[ \t]*', line))
+    if language == 'Rust':
+        return bool(re.fullmatch(
+            r'(?:pub(?:\([^)]*\))?\s+)?use[ \t]+(?:::)?(?:\w+::)+(?:\*|\{[^;{}]*\*\})[ \t]*;[ \t]*',
+            line,
+        ))
+    return False
+
+
 def _required_import_lines(original: str, candidate: str, language: str) -> set[int]:
-    """从文件级显式导入判断仍在使用的原文行，覆盖 Rust、Java 与 C# 别名导入。"""
+    """从文件级显式导入和通配导入判断仍在使用的原文行，覆盖 Rust、Java 与 C# 别名导入。"""
     if language not in {'Rust', 'Java', 'C#'}:
         return set()
     bindings: dict[str, list[int]] = {}
+    wildcards: set[int] = set()
     preceding = ''
     for line_no, line in enumerate(code_text(original, language).splitlines(), 1):
         names: list[str] = []
         if language == 'Rust' and not preceding.startswith('#['):
+            if _is_wildcard_import(line, language):
+                wildcards.add(line_no)
             names = _rust_use_bindings(line)
         elif language == 'Java':
-            match = re.fullmatch(r'import[ \t]+(?:static[ \t]+)?(?:\w+\.)+(\w+)[ \t]*;[ \t]*', line)
-            if match:
-                names = [match.group(1)]
+            if _is_wildcard_import(line, language):
+                wildcards.add(line_no)
+            else:
+                match = re.fullmatch(r'import[ \t]+(?:static[ \t]+)?(?:\w+\.)+(\w+)[ \t]*;[ \t]*', line)
+                if match:
+                    names = [match.group(1)]
         elif language == 'C#':
             match = re.fullmatch(r'(?:global[ \t]+)?using[ \t]+(\w+)[ \t]*=[ \t]*[^;]+;[ \t]*', line)
             if match:
@@ -268,7 +296,10 @@ def _required_import_lines(original: str, candidate: str, language: str) -> set[
         if line.strip():
             preceding = line.strip()
     referenced = set(re.findall(r'(?<![\w:.])[A-Za-z_]\w*', code_text(candidate, language)))
-    return {lines[0] for name, lines in bindings.items() if name in referenced and len(lines) == 1}
+    required = {lines[0] for name, lines in bindings.items() if name in referenced and len(lines) == 1}
+    if referenced:
+        required.update(wildcards)
+    return required
 
 
 def _python_references(text, name):

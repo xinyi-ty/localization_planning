@@ -9,18 +9,15 @@ from localization.codegraph import SymbolIdentity, symbol_identity
 
 @dataclass
 class PublishedTranslation:
-    """当前正式工程已交付的业务文件、入口与文件关联。"""
+    """当前正式工程已交付的业务文件与入口。"""
 
     files: set[str] = field(default_factory=set)
     implemented: set[SymbolIdentity] = field(default_factory=set)
-    source_to_target: dict[str, set[str]] = field(default_factory=dict)
 
     def record(self, result: dict) -> None:
         """更新已经通过公测并发布的本批交付。"""
         self.files.update(result["generated_files"])
         self.implemented.update(symbol_identity(key) for key in result["implemented"])
-        for path, targets in result["source_to_target"].items():
-            self.source_to_target.setdefault(path, set()).update(targets)
 
 
 def prepare_candidate(

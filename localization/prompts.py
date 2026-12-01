@@ -32,7 +32,7 @@ Assembly steps
 Range selection
 - Read files.source as a numbered view of the original. Use its displayed line numbers, starting at 1.
 - The renderer always adds the lines in constraints.fixed_lines, including complete required_units and confirmed enclosing structure. Select the additional original ranges needed for a complete file. Preserve any remaining declarations, test markers, and closing delimiters.
-- Keep necessary imports and test entry declarations when a retained case depends on them. Treat ambiguous dependencies conservatively and never turn a comment into active code.
+- Keep necessary imports (including wildcard imports such as Java import ...*; or Rust use ...::*;) and test entry declarations when a retained case depends on them. Treat ambiguous dependencies conservatively and never turn a comment into active code.
 - If validation_error is present, correct the selection using that feedback and return the complete plan for this round.
 
 Output contract

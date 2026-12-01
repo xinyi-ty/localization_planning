@@ -19,28 +19,27 @@ IMPLEMENTATION PROTOCOL
 4. Review every selected case against the proposed files, including parameterized cases and required imports. Provide complete implementations without placeholders, hard-coded test expectations, or fabricated dependencies. If the supplied evidence cannot support an implementation required to build or run this batch, identify the unresolved requirement in missing.
 
 OUTPUT CONTRACT
-Return one JSON object containing exactly files, missing, source_to_target, and implemented.
+Return one JSON object containing exactly files, missing, and implemented.
 - files maps project-relative POSIX paths to complete production source strings. Include each new or updated file in full. An empty Python __init__.py is permitted. The first batch must supply at least one nonempty business source file.
 - missing is a list of specific requirements that cannot be implemented with the supplied evidence. Return an empty list when the batch is complete.
-- source_to_target maps supplied source file paths to nonempty lists of valid target business file paths. Associate every returned file with the source it serves, including any supporting package files. Existing target files may be referenced when they provide the implementation.
-- implemented is a list of exact three-field source keys (filePath, name, startLine) copied from source_entries. Include only entries actually implemented for this batch and associated with a target path. Using an already existing implementation is valid when its behavior is present. Do not claim other methods merely because they appear in a source block.
+- implemented is a list of exact three-field source keys (filePath, name, startLine) copied from source_entries. Include only entries actually implemented for this batch. Using an already existing implementation is valid when its behavior is present. Do not claim other methods merely because they appear in a source block.
 
 Return the JSON object alone. Omit Markdown fences and explanatory text. In files, encode plain source code as JSON strings without code fences."""
 
 
 LATER_BATCH_PROMPT = """INCREMENTAL UPDATE
 - target_files contains complete originals of all previously passed business files. You may update any of them when needed (for example, registering new modules or exports) and must return the full updated content while preserving all working behavior from earlier batches. Public tests and build files remain read-only.
-- source_to_target gives known file associations from passed batches. Prefer continuing an existing file when it already hosts the relevant class or behavior. If you update a file, preserve earlier behavior and return its full content. Keep files at their existing paths.
+- Prefer continuing an existing file from target_files when it already hosts the relevant class or behavior. Keep files at their existing paths.
 - target_dependencies gives calls from the new public tests to previously delivered target symbols. An empty dependencies list means no existing edge was confirmed by the index. Use the cumulative public tests and source_blocks to understand behavior still required.
 - If the previously delivered implementation already satisfies the current batch, a response with empty files and missing is valid. Report valid associations for any newly confirmed source entries. The cumulative public tests will still run.
 """
 
 LANGUAGE_GUIDANCE = {
     "Python": "Resolve package imports as pytest will. Match the module names and object names used by the tests.",
-    "Java": "Match Maven source roots, package declarations, and public type names to the tests.",
+    "Java": "Match Maven source roots, package declarations, and public type names to the tests. Place implementation .java files under src/main/java.",
     "C#": "Match namespaces, access modifiers, and method signatures. Place implementation .cs files under src.",
-    "C++": "Keep headers and implementations consistent. Check include paths, namespace, signatures, linkage, and do not define a global main() that conflicts with GTest::gtest_main.",
-    "Rust": "Use the crate name from Cargo.toml. Expose the required types, functions, and modules from the library.",
+    "C++": "Keep headers and implementations consistent. Place C++ sources under src and headers under src or include. Check include paths, namespace, signatures, linkage, and do not define a global main() that conflicts with GTest::gtest_main.",
+    "Rust": "Use the crate name from Cargo.toml. Place implementation .rs files under src (with src/lib.rs as the library root) and expose the required types, functions, and modules from the library.",
 }
 
 def build_translation_messages(context: dict, build_files: dict[str, str]) -> list[dict[str, str]]:

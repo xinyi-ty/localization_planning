@@ -121,7 +121,7 @@ def run_repository(config: dict) -> dict:
                 if summary["last_passed_batch"] is None:
                     raise ValueError(f"{repo_name} 第 {number} 批映射未返回源函数，尚无已通过的译文")
                 batch_summary.update(mode="reuse_previous", mapping="no_confirmed_functions",
-                                     generated_files=[], source_to_target={}, implemented=[])
+                                     generated_files=[], implemented=[])
 
             phase = "准备候选工程"
             candidate = batch_logs / "target_project"

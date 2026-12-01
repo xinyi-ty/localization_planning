@@ -1,5 +1,6 @@
 """执行 Docker 公测，核对报告中的用例和实例状态。"""
 
+from collections import Counter
 from collections.abc import Iterator
 from pathlib import Path
 import re
@@ -16,46 +17,71 @@ from .build_config import rust_modules
 TestIdentity = tuple[str, str]
 
 
+def _java_classname(qualified_name: str, package: str | None) -> str:
+    """将上游 Java qualifiedName 转为 Surefire XML 使用的二进制类名（包用 .，内部类用 $）。"""
+    parts = qualified_name.split("::")[:-1]
+    if not parts:
+        return ""
+    if package and parts[0] == package:
+        return f"{package}.{'$'.join(parts[1:])}" if len(parts) > 1 else package
+    return "$".join(parts)
+
+
+def _python_scope(file: Path, classname: str) -> str:
+    """从 pytest XML 的 file 与 classname 剥离模块路径，提取测试类链并组装作用域标识。"""
+    file_posix = file.as_posix()
+    if not classname:
+        return file_posix
+    mod_parts = file.with_suffix("").parts
+    for index in range(len(mod_parts)):
+        module = ".".join(mod_parts[index:])
+        if classname == module:
+            return file_posix
+        if classname.startswith(module + "."):
+            owner = classname[len(module) + 1:]
+            return f"{file_posix}::{owner}"
+    return file_posix
+
+
 @request_scope
-def expected_tests(language: str, cases: list[dict], original_tests: Path, graph: CodeGraph) -> set[TestIdentity]:
-    """使用原文件行号读取测试标识，报告按框架的展示规则比对。"""
+def expected_tests(
+    language: str, cases: list[dict], original_tests: Path, graph: CodeGraph,
+) -> Counter[TestIdentity]:
+    """使用原文件行号和上游完整限定名生成预期用例多重集，对齐各运行器报告格式。"""
     modules = rust_modules(cases) if language == "Rust" else {}
-    if language in {"C++", "Java", "C#"}:
+    if language in {"Python", "C++", "Java", "C#"}:
         for directory in public_directories(original_tests):
             graph.prepare(directory, SDK_LANGUAGES[language])
-    expected = set()
+    expected: Counter[TestIdentity] = Counter()
     for case in cases:
         file, name, line = case["filePath"], case["name"], case["startLine"]
-        if language == "Python":
-            key = file, name
-        elif language == "Rust":
-            key = modules[file], name
+        if language == "Rust":
+            key: TestIdentity = (modules[file], name)
         else:
             origin, indexed_key = indexed_test_key(graph, original_tests, case)
             if language == "C++":
                 identity = indexed_key["testIdentity"]
-                key = identity["suite"], identity["name"]
+                key = (identity["suite"], identity["name"])
             else:
                 node = graph.content(origin, node=indexed_key)["node"]
-                qualified = (node.get("qualifiedName") or "").rsplit("::", 1)[0]
-                if not qualified:
+                qualified = node.get("qualifiedName") or ""
+                parts = qualified.split("::")[:-1]
+                if language == "Python":
+                    owner = ".".join(parts)
+                    key = (f"{file}::{owner}" if owner else file, name)
+                elif not parts:
                     raise ValueError(f"上游未返回测试类的完整限定名：{file}:{line}")
-                if language == "Java":
+                elif language == "Java":
                     original = (original_tests / file).read_text(encoding="utf-8-sig")
-                    package = re.search(r"(?m)^\s*package\s+([\w.]+)\s*;", original)
-                    pkg_parts = package[1].split(".") if package else []
-                    parts = qualified.split("::")
-                    if pkg_parts and parts[:len(pkg_parts)] == pkg_parts:
-                        class_name = "$".join(parts[len(pkg_parts):])
-                        owner = f"{package[1]}.{class_name}"
-                    else:
-                        owner = "$".join(parts)
-                    key = owner, name
+                    package_match = re.search(r"(?m)^\s*package\s+([\w.]+)\s*;", original)
+                    package = package_match[1] if package_match else None
+                    key = (_java_classname(qualified, package), name)
                 else:
-                    key = qualified.replace("::", "."), name
-        if key in expected:
-            raise ValueError(f"测试报告无法区分同名累计用例：{file}:{line} {key}")
-        expected.add(key)
+                    # C#：CLR 嵌套类在 TRX 中用 + 连接，双方统一用 . 对齐。
+                    key = (".".join(parts), name)
+            if key in expected:
+                raise ValueError(f"测试报告无法区分同名累计用例：{file}:{line} {key}")
+        expected[key] += 1
     if not expected:
         raise ValueError("累计预期用例为空")
     return expected
@@ -75,7 +101,8 @@ def xml_results(language: str, reports: list[Path], project: Path) -> Iterator[t
                            for node in root.findall(".//{*}UnitTest")}
             for row in root.findall(".//{*}UnitTestResult"):
                 method = definitions[row.attrib["testId"]]
-                key = method["className"].split(",", 1)[0], normalized_name(method["name"])
+                classname = method["className"].split(",", 1)[0].replace("+", ".")
+                key = (classname, normalized_name(method["name"]))
                 yield key, row.attrib["outcome"] == "Passed"
             continue
 
@@ -85,18 +112,51 @@ def xml_results(language: str, reports: list[Path], project: Path) -> Iterator[t
                 path = Path(row.attrib["file"])
                 if path.is_absolute():
                     path = path.relative_to("/workspace") if path.is_relative_to("/workspace") else path.relative_to(project)
-                key = path.as_posix(), normalized_name(name)
+                scope = _python_scope(path, row.attrib.get("classname", ""))
+                key = (scope, normalized_name(name))
             elif language == "Java":
-                key = row.attrib["classname"], normalized_name(name)
+                key = (row.attrib["classname"], normalized_name(name))
             else:
                 suite = row.attrib["classname"].split("/")
                 # 参数化套件展示为 Prefix/Suite，也可能在末尾附加类型编号。
                 suite_name = suite[-2] if suite[-1].isdigit() and len(suite) > 1 else suite[-1]
-                key = suite_name, name.split("/", 1)[0]
+                key = (suite_name, name.split("/", 1)[0])
             passed = (not any(row.find(status) is not None for status in ("failure", "error", "skipped"))
                       and row.attrib.get("status") not in {"notrun", "disabled"}
                       and row.attrib.get("result") not in {"skipped", "suppressed"})
             yield key, passed
+
+
+def _rust_results(list_file: Path, log: Path) -> list[tuple[TestIdentity, bool]]:
+    """基于 Cargo --list --format=terse 清单逐条核对执行输出，兼容 should_panic 与子模块同名。"""
+    if not list_file.is_file():
+        raise RuntimeError(f"Cargo 公测清单缺失，详见 {log}")
+    listed = re.findall(r"(?m)^(batch_\d+::\S+): test$", list_file.read_text(encoding="utf-8", errors="replace"))
+    if not listed or len(set(listed)) != len(listed):
+        raise RuntimeError(f"Cargo 公测清单为空或包含重复路径，详见 {log}")
+
+    output = log.read_text(encoding="utf-8", errors="replace")
+    summaries = re.findall(
+        r"(?m)^test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;",
+        output,
+    )
+    if len(summaries) != 1:
+        raise RuntimeError(f"Cargo 公测汇总缺失或不唯一，详见 {log}")
+    passed_count, failed_count, ignored_count = (int(value) for value in summaries[0])
+    if passed_count + failed_count + ignored_count != len(listed):
+        raise RuntimeError(f"Cargo 公测执行总数与清单不一致，详见 {log}")
+
+    results: list[tuple[TestIdentity, bool]] = []
+    for full_path in listed:
+        statuses = re.findall(
+            rf"(?m)^test {re.escape(full_path)}(?: - [^\r\n]+)? \.\.\. (ok|FAILED|ignored)\s*$",
+            output,
+        )
+        if len(statuses) != 1:
+            raise RuntimeError(f"Cargo 公测报告缺少或重复条目 {full_path}，详见 {log}")
+        key = (full_path.split("::", 1)[0], full_path.rsplit("::", 1)[-1])
+        results.append((key, statuses[0] == "ok"))
+    return results
 
 
 def run_target_tests(
@@ -130,31 +190,27 @@ def run_target_tests(
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise RuntimeError(f"容器公测未完成，详见 {log}") from exc
 
-    if language == "Python":
-        reports = [logs / ".public-results.xml"]
-    elif language == "Java":
-        reports = sorted((logs / "target/surefire-reports").glob("TEST-*.xml"))
-    elif language == "C#":
-        reports = [logs / ".public-results/results.trx"]
-    elif language == "C++":
-        reports = [logs / "build/results.xml"]
+    if language == "Rust":
+        results = _rust_results(logs / ".public-list.txt", log)
     else:
-        output = log.read_text(encoding="utf-8", errors="replace")
-        results = [
-            ((name.split("::", 1)[0], name.rsplit("::", 1)[-1]), status == "ok")
-            for name, status in re.findall(r"(?m)^test (\S+) \.\.\. (ok|FAILED|ignored)\b", output)
-        ]
-        counts = re.findall(r"(?m)^running (\d+) tests?$", output)
-        if len(counts) != 1 or int(counts[0]) != len(results):
-            raise RuntimeError(f"Cargo 公测报告缺失或不完整，详见 {log}")
-
-    if language != "Rust":
+        if language == "Python":
+            reports = [logs / ".public-results.xml"]
+        elif language == "Java":
+            reports = sorted((logs / "target/surefire-reports").glob("TEST-*.xml"))
+        elif language == "C#":
+            reports = [logs / ".public-results/results.trx"]
+        else:
+            reports = [logs / "build/results.xml"]
         if not reports or any(not path.is_file() for path in reports):
             raise RuntimeError(f"公测报告缺失，详见 {log}")
         results = list(xml_results(language, reports, project))
-    observed = {key for key, _ in results}
+
+    observed: Counter[TestIdentity] = Counter(key for key, _ in results)
     failed = {key for key, passed in results if not passed}
-    if observed != expected or failed:
-        raise RuntimeError(f"公测报告未通过：缺少 {sorted(expected - observed)}，"
-                           f"额外 {sorted(observed - expected)}，失败或跳过 {sorted(failed)}，详见 {log}")
+    if not results or observed != expected or failed:
+        missing = sorted((expected - observed).elements())
+        extra = sorted((observed - expected).elements())
+        raise RuntimeError(
+            f"公测报告未通过：缺少 {missing}，额外 {extra}，失败或跳过 {sorted(failed)}，详见 {log}"
+        )
     return {"passed_cases": sorted(observed), "passed_instances": len(results)}

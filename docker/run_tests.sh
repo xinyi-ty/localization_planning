@@ -42,6 +42,7 @@ case "$language" in
         ;;
     Rust)
         run "编译" cargo test --offline --test public_batch --no-run
+        run "公测清单" bash -c 'cargo test --offline --test public_batch -- --list --format=terse > /test_logs/.public-list.txt'
         run "公测执行" cargo test --offline --test public_batch -- --test-threads=1
         ;;
     *)
