@@ -21,7 +21,6 @@ from .public_test_analysis import (
     call_evidence, is_test, reference_identity, required_units, test_label, unit_evidence, unit_identity,
 )
 from .public_test_plan import finalize_batches
-from .source_extract import python_test_review_sources
 
 if TYPE_CHECKING:
     from .api import Localization
@@ -243,58 +242,6 @@ def source_tests(inventory: dict, language: str) -> list[dict]:
     return tests
 
 
-def owner_name(record):
-    return record['node'].get('qualifiedName', '').rpartition('::')[0]
-
-
-def python_instance_members(record, graph, root, records):
-    """静态索引未跨 setUp 关联接收者时，以初始化关系和类型上下文核对显式访问。"""
-    path = record['key']['filePath']
-    owner = owner_name(record)
-    setup = [item for item in records.values() if owner and owner_name(item) == owner
-             and item['key']['filePath'] == path and item['key']['name'] == 'setUp']
-    bindings = {}
-    for item in [*setup, record]:
-        body = code_text(item['source'], 'Python')
-        assignments = re.findall(r'(?m)^\s*((?:self\.)?[A-Za-z_]\w*)\s*=\s*([A-Za-z_]\w*)\s*\(', body)
-        if assignments:
-            types = graph.callees(root, item['key'])['instantiates']
-            for receiver, name in assignments:
-                matches = [key for key in types if key['name'] == name]
-                bindings[receiver] = (matches[0], item['key']) if len(matches) == 1 else None
-    accesses = re.findall(r'(?<![\w.])((?:self\.)?[A-Za-z_]\w*)\.([A-Za-z_]\w*)[ \t]*(\()?',
-                          code_text(record['source'], 'Python'))
-    for receiver, member, invoked in accesses:
-        if not (binding := bindings.get(receiver)):
-            continue
-        target, initializer = binding
-        context = graph.type_context(root, target)
-        owners = [(target, context['members'])]
-        if not any(item['key']['name'] == member for item in context['members']):
-            owners = [(base['key'], graph.type_context(root, base['key'])['members'])
-                      for base in context['bases'] if base['node']['kind'] in {'class', 'struct', 'interface'}]
-        matches = {}
-        for scope, nodes in owners:
-            for node in nodes:
-                key = index_identity(node['key'])
-                candidate = records.get(key)
-                if not candidate or node['key']['name'] != member:
-                    continue
-                if not invoked:
-                    lines = graph.content(root, file=node['key']['filePath'])['source'].splitlines()
-                    start = node['key']['startLine'] - 1
-                    if not any(line.strip() in {'@property', '@cached_property', '@functools.cached_property'}
-                               for line in lines[max(0, start - 1):start + 1]):
-                        continue
-                matches[key] = (candidate, scope)
-        if len(matches) == 1:
-            candidate, scope = next(iter(matches.values()))
-            evidence = [{'kind': 'instantiates', 'source': symbol_key(initializer), 'target': symbol_key(target)}]
-            if index_identity(scope) != index_identity(target):
-                evidence.append({'kind': 'base_member', 'source': symbol_key(target), 'target': symbol_key(scope)})
-            yield candidate, evidence
-
-
 def source_business_calls(
     test: dict, graph: CodeGraph, root: Path, language: str,
     records: dict[IndexIdentity, dict], test_files: set[str],
@@ -317,10 +264,6 @@ def source_business_calls(
                 ctors, relations = _type_constructors(target, graph, root, language, records, test_files)
                 pending.extend(ctors)
                 evidence.extend(relations)
-            if language == 'Python':
-                for candidate, relations in python_instance_members(record, graph, root, records):
-                    pending.append(candidate)
-                    evidence.extend(relations)
         else:
             source = record['source']
             if (source.strip() and not record['node'].get('isAbstract')
@@ -456,8 +399,6 @@ def map_tests(
         service._embedding_model = JinaEmbeddings(settings['model_path'], settings=settings)
     encoder = service._embedding_model
     test_documents = encoder.encode([record['source'] for record in usable], query=False)
-    if service.source == 'Python':
-        records.update(python_test_review_sources(root, service.graph, usable))
     queries = [test_context(analysis, cases[identity], service.graph) for identity in identities]
     encoded_queries = encoder.encode(queries, query=True)
     query_indices = {identity: index for index, identity in enumerate(identities)}

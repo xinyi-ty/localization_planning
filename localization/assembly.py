@@ -34,20 +34,27 @@ def source_items(text, language):
     return items
 
 
-def _owner_lines(source: str, first: int, last: int, language: str) -> set[int]:
-    """用上游类型范围确认类壳，只选边界和所属命名空间行。"""
+def _container_lines(source: str, container: dict, language: str) -> set[int]:
+    """按上游返回的 containers 范围提取类头、外层类型壳与包/命名空间声明行。"""
+    first = container.get('declarationStartLine', container['startLine'])
+    if language == 'Python':
+        for tokens in python_statements(source):
+            if tokens[0].string == 'class' and tokens[0].start[0] == container['startLine']:
+                return set(range(first, tokens[-1].end[0] + 1))
+        return {first}
+    last = container.get('endLine', first)
     masked = code_text(source, language)
     lines = masked.splitlines(keepends=True)
-    if not 1 <= first < last <= len(lines):
+    if not 1 <= first <= last <= len(lines):
         return set()
     start = sum(map(len, lines[:first - 1]))
     end = start + sum(map(len, lines[first - 1:last]))
+    if container['kind'] == 'namespace' and (first == last or '{' not in masked[start:end]):
+        return set(range(first, last + 1))
     opening = masked.find('{', start, end)
     closing = masked.rfind('}', start, end)
-    if not start <= opening < closing or lines[last - 1].strip() != '}':
+    if not start <= opening < closing:
         return set()
-
-    # 屏蔽字符串和注释后，用括号配对核实上游类型边界。
     stack, pairs = [], {}
     for brace in re.finditer(r'[{}]', masked):
         if brace[0] == '{':
@@ -56,58 +63,7 @@ def _owner_lines(source: str, first: int, last: int, language: str) -> set[int]:
             pairs[stack.pop()] = brace.start()
     if pairs.get(opening) != closing:
         return set()
-
-    selected = set(range(first, masked.count('\n', 0, opening) + 2)) | {last}
-    if language == 'Java':
-        package = re.search(r'^[ \t]*package\s+[\w.]+[ \t]*;', masked[:start], re.MULTILINE)
-        if package:
-            selected.update(range(masked.count('\n', 0, package.start()) + 1,
-                                  masked.count('\n', 0, package.end()) + 2))
-    else:
-        namespaces = re.finditer(r'^[ \t]*namespace\s+[\w.]+\s*([;{])', masked[:start], re.MULTILINE)
-        for namespace in namespaces:
-            close = pairs.get(namespace.start(1), -1)
-            if namespace[1] == ';' or close > closing:
-                selected.update(range(masked.count('\n', 0, namespace.start()) + 1,
-                                      masked.count('\n', 0, namespace.end()) + 2))
-                if close > closing:
-                    selected.add(masked.count('\n', 0, close) + 1)
-    return selected
-
-
-def _python_class_context(source: str, file: str, owners: set[int]) -> tuple[set[int], set[int]]:
-    """查找上游确认的测试类及其外层类声明，并定位由 pytest 隐式调用的类内钩子。"""
-    headers, hooks = set(), set()
-    scopes = [(symtable.symtable(source, file, 'exec'), ())]
-    classes = {}
-    decorator_start = None
-    for tokens in python_statements(source):
-        line = tokens[0].start[0]
-        if tokens[0].string == '@':
-            if decorator_start is None:
-                decorator_start = line
-            continue
-        if tokens[0].string == 'class':
-            classes[line] = (decorator_start or line, tokens[-1].end[0])
-        decorator_start = None
-    while scopes:
-        parent, enclosing = scopes.pop()
-        for child in parent.get_children():
-            if child.get_type() != 'class':
-                continue
-            line = child.get_lineno()
-            chain = (*enclosing, line)
-            scopes.append((child, chain))
-            first, _ = classes[line]
-            if not any(first <= owner <= line for owner in owners):
-                continue
-            for declaration in chain:
-                begin, end = classes[declaration]
-                headers.update(range(begin, end + 1))
-            hooks.update(method.get_lineno() for method in child.get_children()
-                         if method.get_type() == 'function' and method.get_name() in
-                         {'setup_method', 'teardown_method', 'setup_class', 'teardown_class'})
-    return headers, hooks
+    return set(range(first, masked.count('\n', 0, opening) + 2)) | {last}
 
 
 def prepare_round(
@@ -118,22 +74,49 @@ def prepare_round(
     cases = [ref for index, refs in batches.items() if index <= batch_no for ref in refs]
     paths = [name for name, record in analysis['files'].items() if 'source' in record]
     files = prompt_files(analysis, paths)
-    owner_ranges = defaultdict(set)
-    for row in analysis['cases']:
-        if row['case'] in cases and row.get('owner_range'):
-            owner_ranges[row['case']['filePath']].add(tuple(row['owner_range']))
     fixed = defaultdict(set)
     hooks = set()
-    for file, ranges in sorted(owner_ranges.items()):
-        source = analysis['files'][file]['source']
-        if analysis['language'] == 'Python':
-            headers, hook_lines = _python_class_context(source, file, {first for first, _ in ranges})
-            fixed[file].update(headers)
-            hooks.update(unit_identity(unit) for unit in analysis['units']
-                         if unit['filePath'] == file and unit['node']['startLine'] in hook_lines)
-        else:
-            for first, last in sorted(ranges):
-                fixed[file].update(_owner_lines(source, first, last, analysis['language']))
+    selected_rows = [row for row in analysis['cases'] if row['case'] in cases]
+    selected_files = {row['case']['filePath'] for row in selected_rows}
+    selected_suites = set()
+    selected_container_ranges = []
+    for row in selected_rows:
+        case_file = row['case']['filePath']
+        identity = row.get('testIdentity')
+        if isinstance(identity, dict) and identity.get('suite'):
+            parts = identity['suite'].split('::')
+            for i in range(1, len(parts) + 1):
+                selected_suites.add((case_file, '::'.join(parts[:i])))
+        if row.get('container'):
+            selected_suites.add((case_file, row['container']))
+        for container in row.get('containers', ()):
+            file = container['filePath']
+            if file in analysis['files'] and 'source' in analysis['files'][file]:
+                fixed[file].update(_container_lines(analysis['files'][file]['source'], container, analysis['language']))
+            if container['kind'] != 'namespace':
+                selected_suites.add((file, container['name']))
+                if 'endLine' in container:
+                    selected_container_ranges.append((file, container['startLine'], container['endLine']))
+        for span in row.get('fixture_spans', ()):
+            file = span['filePath']
+            if file in analysis['files'] and 'source' in analysis['files'][file]:
+                fixed[file].update(range(span['startLine'], span['endLine'] + 1))
+                for unit in analysis['units']:
+                    if (unit['kind'] != 'test' and unit['filePath'] == file
+                            and span['startLine'] <= unit['startLine'] <= unit['endLine'] <= span['endLine']):
+                        hooks.add(unit_identity(unit))
+    for unit in analysis['units']:
+        identity = unit['node'].get('testIdentity')
+        if not isinstance(identity, dict) or identity.get('role') != 'hook':
+            continue
+        suite = identity.get('suite')
+        in_container = any(
+            unit['filePath'] == f and s <= unit['startLine'] <= e
+            for f, s, e in selected_container_ranges
+        )
+        if (suite is None and unit['filePath'] in selected_files) or in_container or (
+                suite is not None and (unit['filePath'], suite) in selected_suites):
+            hooks.add(unit_identity(unit))
     needed = required_units(analysis, cases, graph, extra_units=hooks)
     if any(row['case'] not in cases and unit_identity(row['unit']) in needed for row in analysis['cases']):
         raise ValueError('本轮累计测试调用后批用例，当前分批无法组装')

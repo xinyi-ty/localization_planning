@@ -28,31 +28,14 @@ def unit_identity(unit):
     return unit['filePath'], unit['startByte'], unit['endByte']
 
 
-def _declaration_start(lines, node, language):
-    """为上游未纳入节点范围的 Python 装饰器与 Rust 属性宏扩展起始行。"""
-    start = node['startLine'] - 1
-    if language not in {'Python', 'Rust'}:
-        return start
-    marker = '@' if language == 'Python' else '#['
-    while start > 0 and lines[start - 1].lstrip().startswith(marker) and not any(
-            char in lines[start - 1] for char in '{};'):
-        start -= 1
-    return start
-
-
 def is_test(node, source, file, language):
-    name = node['name']
-    if language == 'Python':
-        file_path = Path(file)
-        return (file_path.name != 'conftest.py' and file_path.suffix in {'.py', '.pyi'}
-                and name.startswith('test') and not re.search(r'@\w*\.?fixture\b', source))
+    """优先使用上游 testIdentity；Java 多通配导入场景暂保留注解回退。"""
+    identity = node.get('testIdentity')
+    if isinstance(identity, dict):
+        return identity.get('role') == 'case'
     if language == 'Java':
         return bool(re.search(r'@(?:[\w.]+\.)?(?:Test|ParameterizedTest|RepeatedTest|TestFactory|TestTemplate)\b', source))
-    if language == 'C#':
-        return bool(re.search(r'\[(?:[\w.]+\.)?(?:Fact|Theory|Test|TestCase|TestCaseSource|TestMethod|DataTestMethod)\b', source))
-    if language == 'Rust':
-        return bool(re.search(r'#\[\s*(?:[\w:]+::)?test\s*\]', source))
-    return 'testIdentity' in node
+    return False
 
 
 def import_bindings(line):
@@ -90,8 +73,9 @@ def _collect_test_nodes(directories, root, files, language, graph):
                 continue
             source = files[file]['source']
             lines = source.splitlines(keepends=True)
-            first = _declaration_start(lines, node, language)
-            last = node.get('endLine', node['startLine'])
+            span = node['spans'][0]
+            first = span['startLine'] - 1
+            last = span['endLine']
             if first < 0 or last > len(lines) or first >= last:
                 raise ValueError('上游测试节点行号越界')
             start = len(''.join(lines[:first]).encode(files[file]['encoding']))
@@ -115,8 +99,30 @@ def _collect_test_nodes(directories, root, files, language, graph):
                     scope = parent.get('qualifiedName', container['name'])
                     if language in {'Python', 'Java', 'C#'} and parent['filePath'] == node['filePath']:
                         owner_range = (parent['startLine'], parent['endLine'])
+                containers = []
+                for item in located['containers']:
+                    if item['filePath'] != node['filePath']:
+                        continue
+                    entry = {**rebase_key(item, directory, root), 'kind': item['kind']}
+                    if 'endLine' in item:
+                        entry['endLine'] = item['endLine']
+                    if language == 'Python' and item['kind'] == 'class':
+                        entry['declarationStartLine'] = graph.content(directory, node=item)['spans'][0]['startLine']
+                    containers.append(entry)
+                fixture_spans = []
+                fixture = located.get('fixture')
+                if fixture:
+                    for fspan in graph.content(directory, node=fixture)['spans']:
+                        rebased_file = (prefix / fspan['filePath']).as_posix()
+                        if rebased_file in files and 'source' in files[rebased_file]:
+                            fixture_spans.append({
+                                'filePath': rebased_file,
+                                'startLine': fspan['startLine'],
+                                'endLine': fspan['endLine'],
+                            })
                 rows.append({'case': ref, 'unit': unit_reference(unit), 'container': scope,
-                             'owner_range': owner_range, 'testIdentity': node.get('testIdentity')})
+                             'owner_range': owner_range, 'containers': containers,
+                             'fixture_spans': fixture_spans, 'testIdentity': node.get('testIdentity')})
     if not rows:
         raise ValueError('上游索引和测试标记未识别到公测用例')
     seen = set()

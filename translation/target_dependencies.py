@@ -26,23 +26,19 @@ def find_target_dependencies(
         candidates = nodes[case["filePath"], case["name"]]
         if language == "C++" or len(candidates) > 1:
             origin, original_key = indexed_test_key(graph, original_tests, case)
-        if language == "C++":
-            identity = original_key["testIdentity"]
-            candidates = [row for row in candidates if row.get("testIdentity") == identity]
+            if (identity := original_key.get("testIdentity")) is not None:
+                candidates = [row for row in candidates if row.get("testIdentity") == identity]
         if len(candidates) > 1:
-            # 组装可能改变行号，保留真实原文和作用域能确认的候选。
+            # 组装可能改变行号，保留真实原文和外层容器链能确认的候选。
             original_source = graph.content(origin, node=original_key)["source"].strip()
             candidates = [key for key in candidates
                           if graph.content(project, node=key)["source"].strip() == original_source]
             if len(candidates) > 1:
-                original_container = graph.location(origin, original_key)["container"]
-                original_name = original_container["name"] if original_container else None
-                scoped = []
-                for key in candidates:
-                    container = graph.location(project, key)["container"]
-                    if (container["name"] if container else None) == original_name:
-                        scoped.append(key)
-                candidates = scoped
+                original_containers = [c["name"] for c in graph.location(origin, original_key)["containers"]]
+                candidates = [
+                    key for key in candidates
+                    if [c["name"] for c in graph.location(project, key)["containers"]] == original_containers
+                ]
         if len(candidates) != 1:
             raise ValueError(f"无法唯一定位组装后的公测：{case}，候选：{candidates}")
 

@@ -2,7 +2,7 @@
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from os.path import commonprefix
+import logging
 from pathlib import Path
 import re
 import tokenize
@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING
 
 from .config import SDK_LANGUAGES, files_under
 from .codegraph import CodeGraph, IndexIdentity, index_identity, index_key, symbol_identity
+
+logger = logging.getLogger(__name__)
 from .file_context import create_snapshot, check_snapshot, python_statements, code_text
 from .source_dependencies import collect_file_dependencies, collect_python_dependencies
 
@@ -26,6 +28,7 @@ class _SourceLookup:
     contents: dict[IndexIdentity, dict]
     sources: dict[str, str] = field(default_factory=dict)
     python_lines: dict[str, list[list[tokenize.TokenInfo]]] = field(default_factory=dict)
+    symbols_by_file: dict[str, dict] = field(default_factory=dict)
 
     def source(self, file: str) -> str:
         if file not in self.sources:
@@ -59,6 +62,11 @@ class _SourceLookup:
         )
         return {row['filePath'] for row in response.get('dependencies', [])}
 
+    def file_symbols(self, file: str) -> dict:
+        if file not in self.symbols_by_file:
+            self.symbols_by_file[file] = self.graph.file_symbols(self.root, file)
+        return self.symbols_by_file[file]
+
 
 def analyze_source(root: Path, language: str, graph: CodeGraph) -> dict:
     """供映射与提取复用的源函数记录，每条同时保留key、原文和原生节点。"""
@@ -67,32 +75,9 @@ def analyze_source(root: Path, language: str, graph: CodeGraph) -> dict:
     functions = []
     for node in graph.functions(root):
         content = graph.content(root, node=node)
-        functions.append({'key': index_key(node), 'node': node, 'source': content['source']})
+        functions.append({'key': index_key(node), 'node': node, 'source': content['source'], 'spans': content['spans']})
     check_snapshot(snapshot)
     return {'root': str(root), 'language': language, 'functions': functions, 'snapshot': snapshot}
-
-
-def python_test_review_sources(
-    root: Path, graph: CodeGraph, tests: list[dict],
-) -> dict[IndexIdentity, dict]:
-    """为原测试核验补齐 Python 装饰器，沿用原索引定位键。"""
-    lookup = _SourceLookup(root, graph, {})
-    decorated = {}
-    for record in tests:
-        key, source = record['key'], record['source']
-        declaration = source.lstrip()
-        if declaration.startswith('@'):
-            continue
-        file, start = key['filePath'], key['startLine']
-        first = _python_declaration_start(lookup.statements(file), start)
-        if first == start:
-            continue
-        lines = lookup.source(file).splitlines(keepends=True)
-        prefix = ''.join(lines[first - 1:start - 1])
-        header = lines[start - 1]
-        indent = header[:len(header) - len(header.lstrip())]
-        decorated[index_identity(key)] = {**record, 'source': prefix + indent + declaration}
-    return decorated
 
 
 def extract_source(service: "Localization", project: dict, functions: list[dict]) -> dict:
@@ -102,7 +87,7 @@ def extract_source(service: "Localization", project: dict, functions: list[dict]
     graph, language = service.graph, service.source
     nodes = [row['node'] for row in inventory['functions']]
     lookup = _SourceLookup(root, graph, {
-        index_identity(row['key']): {'node': row['node'], 'source': row['source']}
+        index_identity(row['key']): {'node': row['node'], 'source': row['source'], 'spans': row['spans']}
         for row in inventory['functions']
     })
     project_files = [p.relative_to(root).as_posix() for p in files_under(root)]
@@ -118,19 +103,16 @@ def extract_source(service: "Localization", project: dict, functions: list[dict]
             continue
         visited.add(identity)
         unit = lookup.content(selector)
-        spans = source_ranges(unit, lookup.source, project_files, language, root)
-        if language == 'Python':
-            for span in spans:
-                span['startLine'] = _python_declaration_start(
-                    lookup.statements(span['filePath']), span['startLine'])
+        spans = source_ranges(unit, lookup.source)
         destination = entry_ranges if entry else dependency_ranges
         for span in spans:
             key = (span['filePath'], span['startLine'], span['endLine'])
             destination[key] = span
         identifiers = referenced_names(unit['source'], language)
-        candidates, function_references = _collect_unit_dependencies(
+        candidates, reference_ranges, function_references = _collect_unit_dependencies(
             lookup, selector, unit, spans, nodes, language, identifiers,
         )
+        dependency_ranges.update(reference_ranges)
 
         if language == 'Python':
             file_candidates, file_ranges, external = collect_python_dependencies(
@@ -161,6 +143,47 @@ def extract_source(service: "Localization", project: dict, functions: list[dict]
     return result
 
 
+_CONTENT_KINDS = {'function', 'method', 'constructor', 'class', 'struct', 'interface', 'variable', 'constant', 'type_alias'}
+_FILE_RANGE_KINDS = {'enum', 'union', 'trait'}
+_CONTAINER_DELEGATE_KINDS = {'enum_member', 'field', 'property'}
+
+
+def _resolve_reference_target(
+    lookup: _SourceLookup,
+    target: dict,
+    candidates: dict[IndexIdentity, dict],
+    extra_ranges: dict[tuple[str, int, int], dict],
+    *,
+    seen: set[IndexIdentity] | None = None,
+) -> None:
+    """按 getFileSymbols 类型分流函数级引用目标，避免对 enum/field 调用 getContent。"""
+    seen = seen if seen is not None else set()
+    identity = index_identity(target)
+    if identity in seen:
+        return
+    seen.add(identity)
+    symbols = lookup.file_symbols(target['filePath'])['symbols']
+    entry = next((row for row in symbols if index_identity(row['key']) == identity), None)
+    if entry is None:
+        entry = next((row for row in symbols if symbol_identity(row['key']) == symbol_identity(target)), None)
+    if entry is None:
+        logger.warning('getFileSymbols 未找到引用符号：%s', target)
+        return
+    kind = entry['kind']
+    if kind in _CONTENT_KINDS:
+        candidates[index_identity(entry['key'])] = entry['key']
+    elif kind in _FILE_RANGE_KINDS:
+        file = entry['key']['filePath']
+        extra_ranges[(file, entry['startLine'], entry['endLine'])] = {
+            'filePath': file,
+            'name': entry.get('qualifiedName', entry['key']['name']),
+            'startLine': entry['startLine'],
+            'endLine': entry['endLine'],
+        }
+    elif kind in _CONTAINER_DELEGATE_KINDS and entry.get('container'):
+        _resolve_reference_target(lookup, entry['container'], candidates, extra_ranges, seen=seen)
+
+
 def _collect_unit_dependencies(
     lookup: _SourceLookup,
     selector: dict,
@@ -169,9 +192,9 @@ def _collect_unit_dependencies(
     nodes: list[dict],
     language: str,
     identifiers: set[str],
-) -> tuple[dict[IndexIdentity, dict], set[str]]:
-    """整理成员调用、类型关系以及文件依赖筛选所需的引用名。"""
-    candidates = {}
+) -> tuple[dict[IndexIdentity, dict], dict[tuple[str, int, int], dict], set[str]]:
+    """整理成员调用、非函数引用、类型关系以及文件依赖筛选所需的引用名。"""
+    candidates, reference_ranges = {}, {}
     members = [node for node in nodes if any(
         node['filePath'] == span['filePath'] and span['startLine'] <= node['startLine'] <= span['endLine']
         for span in spans)]
@@ -192,6 +215,8 @@ def _collect_unit_dependencies(
         for field in ('functions', 'decorators', 'instantiates'):
             for target in response[field]:
                 candidates[index_identity(target)] = target
+        for target in response['references']:
+            _resolve_reference_target(lookup, target, candidates, reference_ranges)
     if unit['node']['kind'] in {'class', 'struct', 'interface'}:
         context = lookup.graph.type_context(lookup.root, selector)
         for field in ('bases', 'initializers', 'bindings'):
@@ -202,7 +227,7 @@ def _collect_unit_dependencies(
         for target in dependencies['dependencies']:
             if target['name'] in identifiers:
                 candidates[index_identity(target)] = target
-    return candidates, function_references
+    return candidates, reference_ranges, function_references
 
 
 def _resolve_entries(functions: list[dict], nodes: list[dict], owning_unit: Callable[[dict], dict]) -> list[dict]:
@@ -218,74 +243,26 @@ def _resolve_entries(functions: list[dict], nodes: list[dict], owning_unit: Call
     return entries
 
 
-def _python_declaration_start(statements, start):
-    for index, statement in enumerate(statements):
-        first = statement[0]
-        if first.start[0] != start:
-            continue
-        for previous in reversed(statements[:index]):
-            if previous[0].string != '@' or previous[0].start[1] != first.start[1]:
-                break
-            start = previous[0].start[0]
-        break
-    return start
-
-
 def referenced_names(source: str, language: str) -> set[str]:
     return set(re.findall(r'\b[A-Za-z_]\w*\b', code_text(source, language)))
 
 
-def source_ranges(
-    content: dict, source: Callable[[str], str], project_files: list[str], language: str, root: Path,
-) -> list[dict]:
-    """普通单元采用SDK坐标，合并源码按原文逐段定位，不能定位时明确失败。"""
+def source_ranges(content: dict, source: Callable[[str], str]) -> list[dict]:
+    """直接使用上游返回的分段坐标，按原文边界核验。"""
     node = content['node']
-    span = {'filePath': node['filePath'], 'name': node.get('qualifiedName', node['name']),
-            'startLine': node['startLine'], 'endLine': node['endLine']}
-    original = source(node['filePath'])
-    lines = original.splitlines()
-    if not 1 <= span['startLine'] <= span['endLine'] <= len(lines):
-        raise ValueError('上游源码范围无效：' + node['filePath'])
-    merged = node['kind'] in {'class', 'struct', 'interface'} and (
-        language == 'C++' or language == 'C#' and re.search(r'\bpartial\s+(?:class|struct|interface)\b', content['source']))
-    if not merged:
-        return [span]
-    # 上游合并内容使用两个换行连接原文片段。以原文匹配恢复坐标，保持其项目归属判断。
-    remaining = content['source'].strip()
-    files = [node['filePath']] + [file for file in project_files
-        if file != node['filePath'] and Path(file).suffix in {'.cs', '.h', '.hpp', '.hh', '.hxx', '.cc', '.cpp', '.cxx', '.c'}]
-    spans, used = [], set()
-    while remaining:
-        first_line = remaining.split('\n', 1)[0]
-        matches = []
-        for file in files:
-            # 先在本地原文中筛选，只有可能匹配的文件才通过HTTP核对。
-            local = (root / file).read_bytes().decode('utf-8-sig')
-            if first_line not in local:
-                continue
-            text = source(file)
-            offset = text.find(first_line)
-            while offset >= 0:
-                shared = commonprefix([remaining, text[offset:]]).rstrip()
-                if shared and (file, offset) not in used and (
-                        len(shared) == len(remaining) or remaining[len(shared):].startswith('\n\n')):
-                    matches.append((len(shared), file, offset))
-                offset = text.find(first_line, offset + 1)
-        if not matches:
-            raise ValueError('无法从原文确认上游合并源码的位置：' + node['filePath'])
-        longest = max(match[0] for match in matches)
-        matches = [match for match in matches if match[0] == longest]
-        primary = [match for match in matches if match[1] == node['filePath']
-                   and source(match[1])[:match[2]].count('\n') + 1 == node['startLine']]
-        if len(matches) > 1 and not primary:
-            raise ValueError('上游合并源码的原文位置存在歧义：' + node['filePath'])
-        length, file, offset = (primary or matches)[0]
-        start = source(file)[:offset].count('\n') + 1
-        spans.append({'filePath': file, 'name': span['name'], 'startLine': start,
-                      'endLine': start + remaining[:length].count('\n')})
-        used.add((file, offset))
-        remaining = remaining[length:].lstrip()
-    return spans
+    unit_name = node.get('qualifiedName', node['name'])
+    spans = content.get('spans') or []
+    if not spans:
+        raise ValueError('上游源码范围缺失：' + node['filePath'])
+    result = []
+    for item in spans:
+        file = item['filePath']
+        lines = source(file).splitlines()
+        if not 1 <= item['startLine'] <= item['endLine'] <= len(lines):
+            raise ValueError('上游源码范围无效：' + file)
+        result.append({'filePath': file, 'name': unit_name,
+                       'startLine': item['startLine'], 'endLine': item['endLine']})
+    return result
 
 
 
