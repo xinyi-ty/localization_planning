@@ -15,7 +15,7 @@ from .codegraph import CodeGraph, GraphError, request_scope
 from .file_context import SourceText, check_snapshot, snapshot_roots, prompt_files, python_statements, code_text
 from .prompts import RANGE_ASSEMBLY_PROMPT, build_messages
 from .public_test_analysis import (analyze_tests, reference_identity, unit_identity, unit_reference,
-                            import_bindings, binding_name, required_units, test_label)
+                            import_bindings, binding_name, required_scopes, test_label)
 from .public_test_plan import finalize_batches
 
 logger = logging.getLogger(__name__)
@@ -64,6 +64,68 @@ def _container_lines(source: str, container: dict, language: str) -> set[int]:
     if pairs.get(opening) != closing:
         return set()
     return set(range(first, masked.count('\n', 0, opening) + 2)) | {last}
+
+
+_NON_DECLARATION_KINDS = {'namespace', 'module', 'package', 'file'}
+
+
+def file_declarations(analysis: dict, graph: CodeGraph) -> dict[str, list[dict]]:
+    """借助上游 getFileSymbols 收集公测文件内未作为函数单元的声明范围。"""
+    snapshot = analysis['snapshot']
+    root = Path(snapshot['root'])
+    indexed = {(unit['filePath'], unit['name'], unit['startLine']) for unit in analysis['units']}
+    result: dict[str, list[dict]] = {}
+    for directory in snapshot_roots(snapshot):
+        prefix = directory.relative_to(root)
+        for name, record in analysis['files'].items():
+            if 'source' not in record or not Path(name).is_relative_to(prefix):
+                continue
+            relative = Path(name).relative_to(prefix).as_posix()
+            rows = result.setdefault(name, [])
+            for symbol in graph.file_symbols(directory, relative)['symbols']:
+                key = symbol['key']
+                if (name, key['name'], key['startLine']) in indexed:
+                    continue
+                if symbol['kind'] in _NON_DECLARATION_KINDS:
+                    continue
+                rows.append({'filePath': name, 'name': key['name'],
+                             'startLine': symbol['startLine'], 'endLine': symbol['endLine'],
+                             'kind': symbol['kind'],
+                             'qualifiedName': symbol.get('qualifiedName', key['name'])})
+    return result
+
+
+def _future_case_lines(analysis: dict, cases: list[dict]) -> dict[str, set[int]]:
+    """未进入本轮的用例范围，补回同文件声明时不得跨越。"""
+    blocked: dict[str, set[int]] = {}
+    for row in analysis['cases']:
+        if row['case'] not in cases:
+            unit = row['unit']
+            blocked.setdefault(unit['filePath'], set()).update(
+                range(unit['startLine'], unit['endLine'] + 1))
+    return blocked
+
+
+def _declaration_lines(
+    original: str, kept: set[int], candidates: list[dict], language: str, blocked: set[int],
+) -> set[int]:
+    """返回保留代码仍引用、尚未保留且不与未入选用例重叠的同文件声明行。"""
+    lines = original.splitlines(keepends=True)
+    extra: set[int] = set()
+    if not candidates:
+        return extra
+    while True:
+        present = kept | extra
+        text = ''.join(lines[n - 1] for n in sorted(present) if 1 <= n <= len(lines))
+        referenced = set(re.findall(r'(?<![\w:.])[A-Za-z_]\w*', code_text(text, language)))
+        added = set()
+        for row in candidates:
+            span = set(range(row['startLine'], row['endLine'] + 1))
+            if row['name'] in referenced and not span <= present and not span & blocked:
+                added |= span
+        if not added:
+            return extra
+        extra |= added
 
 
 def prepare_round(
@@ -117,12 +179,20 @@ def prepare_round(
         if (suite is None and unit['filePath'] in selected_files) or in_container or (
                 suite is not None and (unit['filePath'], suite) in selected_suites):
             hooks.add(unit_identity(unit))
-    needed = required_units(analysis, cases, graph, extra_units=hooks)
+    needed, declarations = required_scopes(analysis, cases, graph, extra_units=hooks)
     if any(row['case'] not in cases and unit_identity(row['unit']) in needed for row in analysis['cases']):
         raise ValueError('本轮累计测试调用后批用例，当前分批无法组装')
     required = [unit_reference(unit) for unit in analysis['units'] if unit_identity(unit) in needed]
     for unit in required:
         fixed[unit['filePath']].update(range(unit['startLine'], unit['endLine'] + 1))
+    for declaration in declarations:
+        fixed[declaration['filePath']].update(range(declaration['startLine'], declaration['endLine'] + 1))
+        for row in analysis['cases']:
+            unit = row['unit']
+            if (row['case'] not in cases and unit['filePath'] == declaration['filePath']
+                    and not (unit['endLine'] < declaration['startLine']
+                             or unit['startLine'] > declaration['endLine'])):
+                raise ValueError(f"必保的类型声明 {declaration['qualifiedName']} 与后批用例重叠：{row['case']}")
     for row in analysis['cases']:
         unit = row['unit']
         if row['case'] not in cases and fixed.get(unit['filePath'], set()).intersection(
@@ -135,6 +205,19 @@ def prepare_round(
     for file, all_cases in sorted(file_cases.items()):
         if all(case in cases for case in all_cases):
             fixed[file].update(range(1, len(analysis['files'][file]['source'].splitlines()) + 1))
+    # 上游 getCallees 不感知同文件嵌套类型的静态调用，按引用补回并登记为必保声明。
+    declaration_candidates = file_declarations(analysis, graph)
+    blocked_lines = _future_case_lines(analysis, cases)
+    for name in sorted(declaration_candidates):
+        original = analysis['files'][name]['source']
+        extra = _declaration_lines(original, fixed.get(name, set()), declaration_candidates[name],
+                                   analysis['language'], blocked_lines.get(name, set()))
+        if not extra:
+            continue
+        for row in declaration_candidates[name]:
+            if set(range(row['startLine'], row['endLine'] + 1)) <= extra:
+                declarations.append(row)
+        fixed[name].update(extra)
     # 提示词标注行号，模型返回的范围可以定位到原文件。
     for file in files:
         file['source'] = '\n'.join(f'{i}: {line}' for i, line in enumerate(file['source'].splitlines(), 1))
@@ -144,8 +227,11 @@ def prepare_round(
                     'files': files},
         'constraints': {'language': analysis['language'], 'cases': cases,
                         'required_units': required,
+                        'required_declarations': declarations,
                         'fixed_lines': {name: sorted(lines) for name, lines in sorted(fixed.items())},
                         'target_layout': list(analysis['snapshot']['roots'])},
+        'file_declarations': declaration_candidates,
+        'blocked_lines': blocked_lines,
     }
 
 
@@ -157,6 +243,8 @@ def _import_line(line: str, parts: tuple, bindings: set[str]) -> str:
 
 def render_ranges(
     selection: dict, analysis: dict, fixed_lines: dict[str, list[int]],
+    *, declarations: dict[str, list[dict]] | None = None,
+    blocked_lines: dict[str, set[int]] | None = None,
 ) -> dict[str, str]:
     """合并已确认的原文行和模型范围，按原位渲染。"""
     originals = {name: row['source'] for name, row in analysis['files'].items() if 'source' in row}
@@ -185,8 +273,12 @@ def render_ranges(
                 raise ValueError(f'{name} 的保留范围越界、重叠或未按原文顺序排列：{first}–{last}')
             end = last
             chunks.update((n, lines[n - 1]) for n in range(first, last + 1))
+        if declarations and name in declarations:
+            extra = _declaration_lines(originals[name], set(chunks), declarations[name],
+                                       analysis['language'], (blocked_lines or {}).get(name, set()))
+            chunks.update((n, lines[n - 1]) for n in extra)
         file_imports = analysis.get('imports', {}).get(name, ())
-        if analysis['language'] in {'Rust', 'Java', 'C#'}:
+        if analysis['language'] in {'Rust', 'Java', 'C#', 'C++'}:
             candidate = ''.join(chunks[n] for n in sorted(chunks))
             for line_no in _required_import_lines(file_imports, originals[name], candidate, analysis['language']):
                 chunks[line_no] = lines[line_no - 1]
@@ -210,7 +302,7 @@ def render_ranges(
 
 def _required_import_lines(file_imports: list[dict] | tuple[dict, ...], original: str, candidate: str, language: str) -> set[int]:
     """从上游 getFileImports 结构化导入判断仍在使用的原文行。"""
-    if language not in {'Rust', 'Java', 'C#'}:
+    if language not in {'Rust', 'Java', 'C#', 'C++'}:
         return set()
     source_lines = original.splitlines()
     bindings: dict[str, list[tuple[int, ...]]] = {}
@@ -220,7 +312,8 @@ def _required_import_lines(file_imports: list[dict] | tuple[dict, ...], original
         if language == 'Rust' and first > 1 and source_lines[first - 2].lstrip().startswith('#['):
             continue
         span = tuple(range(first, last + 1))
-        if any(binding['isWildcard'] for binding in entry['bindings']):
+        # 上游未给出任何绑定时（C# 命名空间 using、C/C++ include）无法判断引用，保守整行保留。
+        if not entry['bindings'] or any(binding['isWildcard'] for binding in entry['bindings']):
             wildcards.update(span)
         for binding in entry['bindings']:
             if not binding['isWildcard']:
@@ -332,6 +425,14 @@ def _validate_files(
                               if unit_identity(unit) in required)
     if required_counts - present:
         raise ValueError('组装改变或遗漏上游已识别的测试或辅助定义')
+    for declaration in constraints.get('required_declarations', ()):
+        name = declaration['filePath']
+        original_lines = originals[name]['source'].splitlines(keepends=True)
+        text = ''.join(original_lines[declaration['startLine'] - 1:declaration['endLine']])
+        if text not in files.get(name, ''):
+            raise ValueError(
+                f"组装遗漏或改动了公测实例化或引用的类型声明：{name} {declaration['qualifiedName']}"
+                f"（原文第 {declaration['startLine']}–{declaration['endLine']} 行）")
     original_helpers = Counter((unit['filePath'], unit['source'].strip()) for unit in analysis['units']
                                if unit['kind'] != 'test')
     actual_helpers = Counter((unit['filePath'], unit['source'].strip()) for unit in observed['units']
@@ -345,7 +446,7 @@ def _validate_files(
             if not any(candidate == item for candidate in allowed):
                 raise ValueError('组装新增或重排了原文件之外的代码或导入绑定：' + name)
         original_imports = analysis.get('imports', {}).get(name, ())
-        if constraints['language'] in {'Rust', 'Java', 'C#'}:
+        if constraints['language'] in {'Rust', 'Java', 'C#', 'C++'}:
             original_lines = original.splitlines()
             candidate_lines = set(text.splitlines())
             imports = _required_import_lines(original_imports, original, text, constraints['language'])
@@ -376,7 +477,9 @@ def _assemble_round(stage: dict, analysis: dict, graph: CodeGraph, number: int) 
             logger.info('第%s轮组装修正回复：%r', number, response)
         try:
             selection = llm.json_response(response)
-            files = render_ranges(selection, analysis, constraints['fixed_lines'])
+            files = render_ranges(selection, analysis, constraints['fixed_lines'],
+                                  declarations=stage.get('file_declarations'),
+                                  blocked_lines=stage.get('blocked_lines'))
             logger.info('LLM组装完成，用量：%s', response.get('usage'))
             _validate_files(files, constraints, analysis, graph)
         except (ValueError, SyntaxError) as exc:

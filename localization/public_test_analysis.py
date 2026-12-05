@@ -1,13 +1,19 @@
 """识别公测用例和源码范围，按需查询辅助代码的调用关系。"""
 from collections import defaultdict
 from collections.abc import Iterable
+import logging
 import os
 from pathlib import Path
 import re
 
-from .codegraph import CodeGraph, SymbolIdentity, rebase_key, symbol_identity, symbol_key
+from .codegraph import CodeGraph, GraphError, SymbolIdentity, index_key, rebase_key, symbol_identity, symbol_key
 from .config import SDK_LANGUAGES, public_directories, language as normalize_language
 from .file_context import SourceText, create_snapshot, check_snapshot, snapshot_roots
+
+logger = logging.getLogger(__name__)
+
+# 实例化与引用关系指向类型声明，这些声明不在 getAllFunctions 返回的函数单元中。
+DECLARATION_RELATIONS = ('instantiates', 'references')
 
 
 EXTENSIONS = {'python': ('.py', '.pyi'), 'java': ('.java',), 'csharp': ('.cs',),
@@ -192,7 +198,7 @@ def _test_calls(analysis, graph):
     """按关系类别和公测范围收集必保项，类型关系单独作为证据。"""
     snapshot = analysis['snapshot']
     root = Path(snapshot['root'])
-    calls, evidence = defaultdict(set), {}
+    calls, evidence, targets = defaultdict(set), {}, defaultdict(list)
     for directory in snapshot_roots(snapshot):
         prefix = directory.relative_to(root)
         units = {unit['node']['id']: unit for unit in analysis['units']
@@ -205,12 +211,16 @@ def _test_calls(analysis, graph):
                     key = relation[end]
                     key['filePath'] = (prefix / key['filePath']).as_posix()
                 evidence.setdefault(identity, []).append(relation)
+            # 保留索引内原始key供 getContent 定位，另存工程相对路径用于过滤。
+            for field in DECLARATION_RELATIONS:
+                for item in response[field]:
+                    targets[identity].append((directory, item, (prefix / item['filePath']).as_posix()))
             for edge in response['edges']:
                 target = units.get(edge['target'])
                 if edge['source'] == unit['node']['id'] and target and (
                         edge['kind'] == 'calls' or edge['kind'] == 'decorates' and target['kind'] == 'helper'):
                     calls[identity].add(unit_identity(target))
-    return dict(calls), evidence
+    return dict(calls), evidence, dict(targets)
 
 
 def unit_evidence(analysis, selected):
@@ -222,7 +232,7 @@ def required_units(
 ) -> set[tuple[str, int, int]]:
     """按需查询公测调用图，收集可达的必要代码单元。"""
     if 'calls' not in analysis:
-        analysis['calls'], analysis['call_evidence'] = _test_calls(analysis, graph)
+        analysis['calls'], analysis['call_evidence'], analysis['relation_targets'] = _test_calls(analysis, graph)
     selected = {unit_identity(row['unit']) for row in analysis['cases'] if row['case'] in cases}
     if extra_units:
         selected.update(extra_units)
@@ -233,3 +243,58 @@ def required_units(
                 selected.add(target)
                 pending.append(target)
     return selected
+
+
+def _declaration_scopes(
+    analysis: dict, selected: set[tuple[str, int, int]], graph: CodeGraph,
+) -> tuple[list[dict], set[tuple[str, int, int]]]:
+    """把已选单元实例化或引用的类型声明解析为原文范围，并收集声明内的成员单元。"""
+    root = Path(analysis['snapshot']['root'])
+    sources = {name for name, row in analysis['files'].items() if 'source' in row}
+    indexed = {(unit['filePath'], unit['name'], unit['startLine']) for unit in analysis['units']}
+    declarations, members = {}, set()
+    for identity in sorted(selected):
+        for directory, item, file in analysis['relation_targets'].get(identity, ()):
+            key = symbol_key(item)
+            # 外部类型和已是函数单元的目标无需按声明保留。
+            if file not in sources or (file, key['name'], key['startLine']) in indexed:
+                continue
+            try:
+                content = graph.content(directory, node=index_key(item))
+            except GraphError as exc:
+                # 上游白名单未覆盖的节点种类（如 enum、trait）无法按key读取，跳过而不中断组装。
+                logger.warning('跳过无法读取的类型声明 %s（%s:%s）：%s',
+                               key['name'], file, key['startLine'], exc)
+                continue
+            prefix = directory.relative_to(root)
+            node = content['node']
+            for span in content['spans']:
+                path = (prefix / span['filePath']).as_posix()
+                if path not in sources:
+                    continue
+                first, last = span['startLine'], span['endLine']
+                declarations.setdefault((path, first, last), {
+                    'filePath': path, 'startLine': first, 'endLine': last,
+                    'name': key['name'], 'kind': node.get('kind', ''),
+                    'qualifiedName': node.get('qualifiedName', key['name']),
+                })
+                for unit in analysis['units']:
+                    if (unit['filePath'] == path
+                            and first <= unit['startLine'] and unit['endLine'] <= last):
+                        members.add(unit_identity(unit))
+    return [declarations[name] for name in sorted(declarations)], members
+
+
+def required_scopes(
+    analysis: dict, cases: list[dict], graph: CodeGraph,
+    *, extra_units: set[tuple[str, int, int]] | None = None,
+) -> tuple[set[tuple[str, int, int]], list[dict]]:
+    """在必保函数单元之外，纳入公测实例化或引用的类型声明及其成员单元。"""
+    extra = set(extra_units or ())
+    selected = set(required_units(analysis, cases, graph, extra_units=extra))
+    while True:
+        declarations, members = _declaration_scopes(analysis, selected, graph)
+        if members <= selected:
+            return selected, declarations
+        extra |= members - selected
+        selected = set(required_units(analysis, cases, graph, extra_units=extra))

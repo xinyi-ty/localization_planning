@@ -16,7 +16,9 @@ from . import llm
 from .codegraph import CodeGraph, IndexIdentity, index_identity, index_key, symbol_identity, symbol_key
 from .config import load_config
 from .file_context import check_snapshot, code_text
-from .prompts import MAPPING_REVIEW_PROMPT, SOURCE_TEST_REVIEW_PROMPT, build_messages
+from .prompts import (
+    MAPPING_RECONFIRM_PROMPT, MAPPING_REVIEW_PROMPT, SOURCE_TEST_REVIEW_PROMPT, build_messages,
+)
 from .public_test_analysis import (
     call_evidence, is_test, reference_identity, required_units, test_label, unit_evidence, unit_identity,
 )
@@ -31,6 +33,7 @@ logger = logging.getLogger(__name__)
 CHUNK_OVERLAP = 256
 SOURCE_TEST_LIMIT = 3
 SYMBOL_BONUS_LIMIT = 2
+EVIDENCE_LINE_LIMIT = 3
 COMMON_SYMBOLS = {
     'test', 'assert', 'true', 'false', 'none', 'null', 'self', 'this', 'super',
     'class', 'struct', 'interface', 'public', 'private', 'protected', 'static', 'void',
@@ -371,6 +374,27 @@ def source_business_calls(
     return functions, evidence
 
 
+def _direct_call_evidence(context: str, candidates: list[dict]) -> list[list[dict]]:
+    """按规范化名称在目标公测上下文定位同名调用行，作为二次核验的结构化证据。"""
+    indexed = []
+    for number, line in enumerate(context.splitlines(), 1):
+        tokens = {_canonical_symbol(token) for token in re.findall(r'\b[A-Za-z_]\w*\b', line)}
+        if tokens:
+            indexed.append((number, line.strip(), tokens))
+    evidence = []
+    for candidate in candidates:
+        canonical = _canonical_symbol(candidate['name'])
+        hits = []
+        if len(canonical) >= 3:
+            for number, text, tokens in indexed:
+                if canonical in tokens:
+                    hits.append({'line': number, 'text': text[:200]})
+                    if len(hits) >= EVIDENCE_LINE_LIMIT:
+                        break
+        evidence.append(hits)
+    return evidence
+
+
 def verify_candidates(case, context, candidates, records, source_language, target_language, evidence):
     """使用已有函数原文核验候选，仅将有效编号转换回三元key。"""
     payload = {'source_language': source_language, 'target_language': target_language,
@@ -381,9 +405,18 @@ def verify_candidates(case, context, candidates, records, source_language, targe
                     'source': records[index_identity(candidate)]['source']}
                    for number, candidate in enumerate(candidates, 1)]}
     selected, usage = review_numbers(MAPPING_REVIEW_PROMPT, payload, len(candidates), '映射')
+    if not selected:
+        # 首次为空不直接放弃：补上同名调用证据，要求模型逐候选判定以避免整体弃权。
+        direct = _direct_call_evidence(context, candidates)
+        payload['candidates'] = [
+            {**candidate, 'direct_call_evidence': hits}
+            for candidate, hits in zip(payload['candidates'], direct, strict=True)
+        ]
+        selected, usage = reconfirm_numbers(payload, len(candidates), case)
+        if not selected:
+            return []
     result = [index_key(candidates[i - 1]) for i in selected]
-    if result:
-        logger.info('映射核验完成 case=%s selected=%s usage=%s', case, result, usage)
+    logger.info('映射核验完成 case=%s selected=%s usage=%s', case, result, usage)
     return result
 
 
@@ -412,6 +445,46 @@ def validate_review_numbers(numbers: list[int], count: int) -> None:
         raise ValueError(f'候选编号须在 1 到 {count} 之间')
     if len(set(numbers)) != len(numbers):
         raise ValueError('模型回复包含重复候选编号')
+
+
+def parse_reconfirm_decisions(response: dict, count: int) -> list[int]:
+    """解析逐候选判定，要求每个候选恰好回答一次。"""
+    decisions = llm.json_response(response, expected=list)
+    if len(decisions) != count:
+        raise llm.ReplyFormatError(f'须对全部{count}个候选逐一判定，实际收到{len(decisions)}条')
+    selected, seen = [], set()
+    for item in decisions:
+        if (not isinstance(item, dict) or type(item.get('number')) is not int
+                or type(item.get('selected')) is not bool
+                or not isinstance(item.get('reason'), str) or not item['reason'].strip()):
+            raise llm.ReplyFormatError('每条判定须包含整数number、布尔selected和非空reason')
+        number = item['number']
+        if not 1 <= number <= count:
+            raise llm.ReplyFormatError(f'候选编号须在1到{count}之间')
+        if number in seen:
+            raise llm.ReplyFormatError('判定包含重复候选编号')
+        seen.add(number)
+        if item['selected']:
+            selected.append(number)
+    return selected
+
+
+def reconfirm_numbers(payload: dict, count: int, case) -> tuple[list[int], dict | None]:
+    """首次核验为空时的逐候选复核，仍无候选则视为放弃。"""
+    messages = build_messages(MAPPING_RECONFIRM_PROMPT, payload)
+    try:
+        selected, response = llm.request_with_format_repair(
+            messages, lambda reply: parse_reconfirm_decisions(reply, count), f'映射二次核验 case={case}')
+    except OSError as exc:
+        exc.add_note(f'映射二次核验调用失败 case={case}')
+        raise
+    except ValueError as exc:
+        # 二次核验自身回复无效时不再上抛，避免把可继续的映射流程整体中断。
+        logger.warning('映射二次核验回复无效，放弃该用例 case=%s：%s', case, exc)
+        return [], None
+    if not selected:
+        logger.warning('映射二次核验仍未确认候选，放弃该用例 case=%s', case)
+    return selected, response.get('usage')
 
 
 def review_numbers(prompt: str, payload: dict, count: int, stage: str) -> tuple[list[int], dict | None]:

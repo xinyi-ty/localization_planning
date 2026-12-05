@@ -13,6 +13,7 @@ from localization.config import SDK_LANGUAGES, public_directories
 from localization.public_test_analysis import indexed_test_key
 
 from .build_config import rust_modules
+from .diagnostics import contract_failure, extract_diagnostics
 
 TestIdentity = tuple[str, str]
 
@@ -158,6 +159,31 @@ def _rust_results(list_file: Path, log: Path) -> list[tuple[TestIdentity, bool]]
     return results
 
 
+def probe_compilation(language: str, cases: list[dict], project: Path, logs: Path) -> list[str]:
+    """只编译或收集本批累计公测，返回可供模型修正的诊断；通过时返回空列表。"""
+    script = Path(__file__).resolve().parents[1] / "docker" / "run_tests.sh"
+    log = logs / "probe.log"
+    case_files = sorted({case["filePath"] for case in cases})
+    command = [
+        "docker", "run", "--rm", "--pull", "never",
+        "--mount", f"type=bind,source={project},target=/target_project,readonly",
+        "--mount", f"type=bind,source={script},target=/run_tests.sh,readonly",
+        "--workdir", "/workspace", "localization-test:latest",
+        "bash", "/run_tests.sh", language, "probe", *case_files,
+    ]
+    with log.open("w", encoding="utf-8") as stream:
+        stream.write(f"$ {shlex.join(command)}\n")
+        stream.flush()
+        try:
+            subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT, timeout=240, check=True)
+        except subprocess.CalledProcessError:
+            # 探测失败是预期路径，诊断由调用方决定是否回喂。
+            return extract_diagnostics(language, log)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise RuntimeError(f"编译探测未完成，详见 {log}") from exc
+    return []
+
+
 def run_target_tests(
     language: str,
     cases: list[dict],
@@ -185,7 +211,9 @@ def run_target_tests(
         try:
             subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT, timeout=240, check=True)
         except subprocess.CalledProcessError as exc:
-            raise RuntimeError(f"容器公测命令失败，退出码 {exc.returncode}，详见 {log}") from exc
+            failure = RuntimeError(f"容器公测命令失败，退出码 {exc.returncode}，详见 {log}")
+            failure.contract_diagnostics = contract_failure(language, log)
+            raise failure from exc
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise RuntimeError(f"容器公测未完成，详见 {log}") from exc
 

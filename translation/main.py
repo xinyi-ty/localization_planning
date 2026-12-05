@@ -14,8 +14,8 @@ from localization.llm import load_model_settings
 from .build_config import infer_rust_library, prepare_target_test_config
 from .target_dependencies import find_target_dependencies
 from .target_project import PublishedTranslation, prepare_candidate, publish_project
-from .target_verification import run_target_tests
-from .translate_batch import translate_batch
+from .target_verification import probe_compilation, run_target_tests
+from .translate_batch import translate_batch, translate_repair
 
 
 @dataclass(frozen=True)
@@ -25,6 +25,10 @@ class RepositoryPaths:
     source: Path
     original_tests: Path
     target: Path
+
+
+# 编译或运行期契约诊断的回灌次数上限，超过后按原流程报告失败。
+MAX_REPAIR_ROUNDS = 2
 
 
 def write_summary(path: Path, summary: dict) -> None:
@@ -111,7 +115,12 @@ def run_repository(config: dict) -> dict:
 
             phase = "本批映射和源码获取"
             cumulative_cases.extend(new_cases)
-            functions = locator.map_tests(repo_name, {number: new_cases})[number]
+            # 被推迟批次的用例早已进入累计公测，映射与源码提取必须一并覆盖，
+            # 否则它们的源函数永远不会被切片和翻译，累计公测必然缺少符号。
+            effective_new_cases = [*pending_cases, *new_cases]
+            if pending_cases:
+                batch_summary["remapped_pending_cases"] = len(pending_cases)
+            functions = locator.map_tests(repo_name, {number: effective_new_cases})[number]
             if functions:
                 ranges = locator.extract_source(repo_name, functions)
                 if not ranges.get("entry_units"):
@@ -152,7 +161,6 @@ def run_repository(config: dict) -> dict:
             if rust_library is not None:
                 batch_summary["build_config"]["rust_library"] = rust_library
             if located is not None:
-                effective_new_cases = [*pending_cases, *new_cases]
                 phase = "查询已有目标依赖"
                 target_dependencies = (
                     find_target_dependencies(
@@ -168,25 +176,67 @@ def run_repository(config: dict) -> dict:
                     shutil.rmtree(graph_index)
 
                 phase = "翻译"
+                batch_input = {
+                    "repository": repo_name, "batch": number, "source_root": paths.source,
+                    "source_language": locator.source, "target_language": locator.target,
+                    "new_cases": effective_new_cases, **located,
+                }
                 translation = translate_batch(
-                    {"repository": repo_name, "batch": number, "source_root": paths.source,
-                     "source_language": locator.source, "target_language": locator.target,
-                     "new_cases": effective_new_cases, **located},
-                    candidate, test_paths, build_files, batch_logs, published, target_dependencies,
+                    batch_input, candidate, test_paths, build_files, batch_logs,
+                    published, target_dependencies,
                 )
                 batch_summary.update(translation)
 
+                # 编译诊断回灌：产物无法编译时把诊断交回模型修正，最多 MAX_REPAIR_ROUNDS 次。
+                for repair_round in range(1, MAX_REPAIR_ROUNDS + 1):
+                    phase = "编译探测"
+                    diagnostics = probe_compilation(
+                        locator.target, cumulative_cases, candidate, batch_logs,
+                    )
+                    if not diagnostics:
+                        break
+                    phase = f"编译诊断修正 {repair_round}"
+                    translation = translate_repair(
+                        batch_input, candidate, test_paths, build_files, batch_logs,
+                        published, target_dependencies, diagnostics, repair_round,
+                    )
+                    batch_summary["repairs"] = batch_summary.get("repairs", 0) + 1
+                    batch_summary.update(translation)
+                else:
+                    # 修正次数用尽仍无法编译，交给累计公测阶段按原流程报告失败。
+                    phase = "编译探测"
+                    probe_compilation(locator.target, cumulative_cases, candidate, batch_logs)
+
             phase = "累计公测验证"
-            try:
-                tested = run_target_tests(
-                    locator.target, cumulative_cases, paths.original_tests, candidate, batch_logs, locator.graph,
-                )
-            except RuntimeError as exc:
-                # 后续无映射批次若因引用尚未翻译的新符号导致复用公测失败，且仍有后续批次时延后合并翻译。
-                if located is None and number < last_batch:
-                    _defer("defer_reuse_failure", {"reuse_error": str(exc)})
+            deferred_reuse = None
+            for repair_round in range(1, MAX_REPAIR_ROUNDS + 1):
+                try:
+                    tested = run_target_tests(
+                        locator.target, cumulative_cases, paths.original_tests, candidate,
+                        batch_logs, locator.graph,
+                    )
+                except RuntimeError as exc:
+                    diagnostics = getattr(exc, "contract_diagnostics", None)
+                    # 仅契约类错误回灌；断言失败属于实现语义问题，按原流程失败。
+                    if located is None or not diagnostics or repair_round == MAX_REPAIR_ROUNDS:
+                        # 后续无映射批次若因引用尚未翻译的新符号导致复用公测失败，且仍有后续批次时延后合并翻译。
+                        if located is None and number < last_batch:
+                            deferred_reuse = str(exc)
+                            break
+                        raise
+                    phase = f"运行期契约修正 {repair_round}"
+                    translation = translate_repair(
+                        batch_input, candidate, test_paths, build_files, batch_logs,
+                        published, target_dependencies, diagnostics, repair_round,
+                    )
+                    batch_summary["repairs"] = batch_summary.get("repairs", 0) + 1
+                    batch_summary.update(translation)
+                    phase = "累计公测验证"
                     continue
-                raise
+                break
+            if deferred_reuse is not None:
+                _defer("defer_reuse_failure", {"reuse_error": deferred_reuse})
+                continue
             batch_summary.update(tested)
 
             phase = "发布本批结果"

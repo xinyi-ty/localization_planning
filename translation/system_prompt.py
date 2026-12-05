@@ -17,11 +17,12 @@ IMPLEMENTATION PROTOCOL
    Determine return types from both source return semantics and target test assertions. Use native Boolean types (such as bool or boolean) for true/false outcomes; use optional or nullable wrappers only when value absence has distinct behavior in the source or target contract, and verify both true and false assertions (especially where the test framework converts values to Boolean implicitly).
 3. Use production_layout and the exact build files below to choose paths and check that each file can be imported or compiled. Use the target-language standard library and only the external dependencies declared in the supplied build files. Keep the tests, resources, test harness, and build configuration intact.
 4. Review every selected case against the proposed files, including parameterized cases and required imports. Provide complete implementations without placeholders, hard-coded test expectations, or fabricated dependencies. If the supplied evidence cannot support an implementation required to build or run this batch, identify the unresolved requirement in missing.
+5. The public tests may reference names that exist nowhere in the source project: constants, helper functions, type aliases, or namespaces that the target tests introduce as their own convention. A target test may, for example, compare against an identifier such as BACKEND_COREMC where the source only carries the equivalent string literal. Every such name is part of the target contract and must be defined in the produced files: take the value from the semantically equivalent source literal, and derive helper behavior from how the test uses it. Never omit such a name because the source has no same-named symbol, and never report it in missing.
 
 OUTPUT CONTRACT
 Return one JSON object containing exactly files, missing, and implemented.
 - files maps project-relative POSIX paths to complete production source strings. Include each new or updated file in full. An empty Python __init__.py is permitted. The first batch must supply at least one nonempty business source file.
-- missing is a list of specific requirements that cannot be implemented with the supplied evidence. Return an empty list when the batch is complete.
+- missing is a list of specific requirements that cannot be implemented with the supplied evidence. Return an empty list when the batch is complete. Do not use it for target-test conventions absent from the source: those are implementable from the tests themselves and must appear in files.
 - implemented is a list of exact three-field source keys (filePath, name, startLine) copied from source_entries. Include only entries actually implemented for this batch. Using an already existing implementation is valid when its behavior is present. Do not claim other methods merely because they appear in a source block.
 
 Return the JSON object alone. Omit Markdown fences and explanatory text. In files, encode plain source code as JSON strings without code fences."""
@@ -31,8 +32,40 @@ LATER_BATCH_PROMPT = """INCREMENTAL UPDATE
 - target_files contains complete originals of all previously passed business files. You may update any of them when needed (for example, registering new modules or exports) and must return the full updated content while preserving all working behavior from earlier batches. Public tests and build files remain read-only.
 - Prefer continuing an existing file from target_files when it already hosts the relevant class or behavior. Keep files at their existing paths.
 - target_dependencies gives calls from the new public tests to previously delivered target symbols. An empty dependencies list means no existing edge was confirmed by the index. Use the cumulative public tests and source_blocks to understand behavior still required.
+- The cumulative public tests may reference convention names that no source symbol and no previously delivered file defines. Add or update the definitions in the files you return, and return the full updated content of every file you change.
 - If the previously delivered implementation already satisfies the current batch, a response with empty files and missing is valid. Report valid associations for any newly confirmed source entries. The cumulative public tests will still run.
 """
+
+REPAIR_PROMPT = """REPAIR REQUEST
+The files you returned for this batch did not pass the target toolchain. The diagnostics below come from compiling or collecting the cumulative public tests against your files.
+
+DIAGNOSTICS
+{diagnostics}
+
+REPAIR PROTOCOL
+1. Read every diagnostic and identify the exact contract it violates: a missing or misnamed symbol, a signature or argument mismatch, a wrong module or import path, a namespace or visibility problem, an illegal literal, or a type error in your own code.
+2. Fix the cause in the business source files. Public tests, resources, and build files are read-only and must never be modified.
+3. Every name a diagnostic reports as missing is implementable from the tests and the source, and must be defined in files. This covers symbols your files fail to expose, namespaces and modules the tests import, and target-test conventions absent from the source. Never copy a diagnostic's symbol name into missing: a non-empty missing fails the batch.
+4. When the fix needs a library or header that the supplied build files do not provide, reimplement the required behavior with the target standard library instead of importing an unavailable dependency.
+5. Keep every behavior that already works. Change only what the diagnostics require, and return the full updated content of each file you change.
+6. Do not silence a diagnostic by deleting the tested behavior, weakening a check, or hard-coding an expected value.
+
+Return the same JSON object as before, containing exactly files, missing, and implemented. missing must be an empty list: the diagnostics already state what is wrong, and every one of them is fixable from the supplied evidence. Report the same implemented entries unless a diagnostic shows an entry was implemented incorrectly."""
+
+
+def build_repair_messages(context: dict, build_files: dict[str, str],
+                          files: dict[str, str], diagnostics: list[str]) -> list[dict[str, str]]:
+    """把编译诊断与当前产物一起交给模型，要求只修正诊断指出的问题。"""
+    system = build_translation_messages(context, build_files)[0]["content"]
+    repair = dict(context)
+    repair["previous_attempt_files"] = files
+    repair["diagnostics"] = diagnostics
+    return [
+        {"role": "system", "content": system + "\n\n" + REPAIR_PROMPT.format(
+            diagnostics="\n".join(diagnostics))},
+        {"role": "user", "content": json.dumps(repair, ensure_ascii=False, indent=2)},
+    ]
+
 
 LANGUAGE_GUIDANCE = {
     "Python": "Resolve package imports as pytest will. Match the module names and object names used by the tests.",
