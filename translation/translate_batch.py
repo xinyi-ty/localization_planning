@@ -123,7 +123,7 @@ def validated_files(
         if not source.strip() and not empty_package:
             raise ReplyFormatError(f"业务源码为空：{name!r}")
         produced[target] = source.encode("utf-8")
-    if number == 1 and not any(source.strip() for source in files.values()):
+    if not target_files and not any(source.strip() for source in files.values()):
         raise ReplyFormatError("首批未返回非空业务源码文件")
     if any(parent in produced for target in produced for parent in target.parents):
         raise ReplyFormatError("模型返回的业务路径同时用作文件和目录")

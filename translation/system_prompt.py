@@ -44,7 +44,7 @@ LANGUAGE_GUIDANCE = {
 
 def build_translation_messages(context: dict, build_files: dict[str, str]) -> list[dict[str, str]]:
     """基础提示词共享，后批附加续写约束和实际构建配置。"""
-    system = SYSTEM_PROMPT if context["batch"] == 1 else SYSTEM_PROMPT + "\n\n" + LATER_BATCH_PROMPT
+    system = SYSTEM_PROMPT if not context.get("existing_paths") else SYSTEM_PROMPT + "\n\n" + LATER_BATCH_PROMPT
     guidance = LANGUAGE_GUIDANCE[context["target_language"]]
     configuration = "\n\n".join(
         f"File: {name}\n{source}" for name, source in build_files.items()

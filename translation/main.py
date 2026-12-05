@@ -94,6 +94,8 @@ def run_repository(config: dict) -> dict:
 
         # 3. 按批准备输入、翻译、验收和发布。
         cumulative_cases: list[dict] = []
+        pending_cases: list[dict] = []
+        last_batch = max(batches)
         published = PublishedTranslation()
         for number, new_cases in batches.items():
             phase = "准备批次日志"
@@ -119,7 +121,16 @@ def run_repository(config: dict) -> dict:
                 located = None
             if located is None:
                 if summary["last_passed_batch"] is None:
-                    raise ValueError(f"{repo_name} 第 {number} 批映射未返回源函数，尚无已通过的译文")
+                    if number == last_batch:
+                        raise ValueError(f"{repo_name} 第 {number} 批映射未返回源函数，尚无已通过的译文")
+                    pending_cases.extend(new_cases)
+                    batch_summary.update(mode="defer_until_first_mapping", mapping="no_confirmed_functions")
+                    write_summary(batch_logs / "summary.json", {
+                        **batch_summary, "status": "deferred", "stage": phase,
+                    })
+                    summary["batches"][number] = "deferred"
+                    write_summary(logs / "summary.json", summary)
+                    continue
                 batch_summary.update(mode="reuse_previous", mapping="no_confirmed_functions",
                                      generated_files=[], implemented=[])
 
@@ -138,13 +149,14 @@ def run_repository(config: dict) -> dict:
             if rust_library is not None:
                 batch_summary["build_config"]["rust_library"] = rust_library
             if located is not None:
+                effective_new_cases = [*pending_cases, *new_cases]
                 phase = "查询已有目标依赖"
                 target_dependencies = (
                     find_target_dependencies(
                         locator.graph, locator.target, paths.original_tests, candidate,
-                        new_cases, test_paths, published.files,
+                        effective_new_cases, test_paths, published.files,
                     )
-                    if number > 1 else []
+                    if summary["last_passed_batch"] is not None else []
                 )
 
                 # 索引是候选工程的临时数据，测试报告留在批次日志目录。
@@ -156,7 +168,7 @@ def run_repository(config: dict) -> dict:
                 translation = translate_batch(
                     {"repository": repo_name, "batch": number, "source_root": paths.source,
                      "source_language": locator.source, "target_language": locator.target,
-                     "new_cases": new_cases, **located},
+                     "new_cases": effective_new_cases, **located},
                     candidate, test_paths, build_files, batch_logs, published, target_dependencies,
                 )
                 batch_summary.update(translation)
@@ -170,6 +182,7 @@ def run_repository(config: dict) -> dict:
             phase = "发布本批结果"
             previous = batch_logs / "previous_target_project"
             publish_project(candidate, paths.target, previous)
+            pending_cases.clear()
             published.record(batch_summary)
             summary["last_passed_batch"] = number
 

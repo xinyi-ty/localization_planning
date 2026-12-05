@@ -86,10 +86,10 @@ def extract_source(service: "Localization", project: dict, functions: list[dict]
         for row in inventory['functions']
     })
     project_files = [p.relative_to(root).as_posix() for p in files_under(root)]
-    entries = _resolve_entries(functions, nodes, lookup.owning_unit)
+    entries, direct_entry_ranges = _resolve_entries(functions, nodes, lookup)
     pending, visited = deque((selector, True) for selector in entries), set()
     result = {'entry_units': [], 'dependencies': {'project': [], 'external': []}}
-    entry_ranges, dependency_ranges = {}, {}
+    entry_ranges, dependency_ranges = dict(direct_entry_ranges), {}
     # 队列中的每项都是已确认的源码单元。文件查询只提供候选，不直接扩大交付范围。
     while pending:
         selector, entry = pending.popleft()
@@ -228,17 +228,41 @@ def _collect_unit_dependencies(
     return candidates, reference_ranges, function_references
 
 
-def _resolve_entries(functions: list[dict], nodes: list[dict], owning_unit: Callable[[dict], dict]) -> list[dict]:
-    """公开输入用三元键定位，索引查询沿用上游的完整定位键。"""
-    entries = []
+def _resolve_entries(
+    functions: list[dict], nodes: list[dict], lookup: _SourceLookup,
+) -> tuple[list[dict], dict[tuple[str, int, int], dict]]:
+    """公开输入用三元键定位函数或非函数业务符号，索引查询沿用上游完整定位键。"""
+    entries, direct_ranges = [], {}
     for function in functions:
         candidates = [node for node in nodes if symbol_identity(function) == symbol_identity(node)]
-        if not candidates:
-            raise ValueError('未找到入口函数：' + repr(function))
-        if len(candidates) != 1:
+        if len(candidates) > 1:
             raise ValueError('入口函数三元定位键存在歧义：' + repr(function))
-        entries.append(owning_unit(candidates[0]))
-    return entries
+        if len(candidates) == 1:
+            entries.append(lookup.owning_unit(candidates[0]))
+            continue
+        symbols = lookup.file_symbols(function['filePath'])['symbols']
+        matched = [row for row in symbols if symbol_identity(row['key']) == symbol_identity(function)]
+        if not matched:
+            raise ValueError('未找到入口函数：' + repr(function))
+        if len(matched) > 1:
+            raise ValueError('入口符号三元定位键存在歧义：' + repr(function))
+        entry = matched[0]
+        kind = entry['kind']
+        if kind in _CONTENT_KINDS:
+            entries.append(entry['key'])
+        elif kind in _FILE_RANGE_KINDS:
+            file = entry['key']['filePath']
+            direct_ranges[(file, entry['startLine'], entry['endLine'])] = {
+                'filePath': file,
+                'name': entry.get('qualifiedName', entry['key']['name']),
+                'startLine': entry['startLine'],
+                'endLine': entry['endLine'],
+            }
+        elif kind in _CONTAINER_DELEGATE_KINDS and entry.get('container'):
+            entries.append(entry['container'])
+        else:
+            raise ValueError('不支持的入口符号类型：' + repr(function))
+    return entries, direct_ranges
 
 
 def referenced_names(source: str, language: str) -> set[str]:
