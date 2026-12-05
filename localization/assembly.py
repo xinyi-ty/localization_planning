@@ -185,13 +185,14 @@ def render_ranges(
                 raise ValueError(f'{name} 的保留范围越界、重叠或未按原文顺序排列：{first}–{last}')
             end = last
             chunks.update((n, lines[n - 1]) for n in range(first, last + 1))
+        file_imports = analysis.get('imports', {}).get(name, ())
         if analysis['language'] in {'Rust', 'Java', 'C#'}:
             candidate = ''.join(chunks[n] for n in sorted(chunks))
-            for line_no in _required_import_lines(originals[name], candidate, analysis['language']):
+            for line_no in _required_import_lines(file_imports, originals[name], candidate, analysis['language']):
                 chunks[line_no] = lines[line_no - 1]
         if analysis['language'] == 'Python':
             try:
-                _restore_python_imports(originals[name], chunks, name)
+                _restore_python_imports(originals[name], chunks, name, file_imports)
             except IndentationError as exc:
                 if exc.lineno and 1 <= exc.lineno <= len(chunks):
                     original_line = sorted(chunks)[exc.lineno - 1]
@@ -207,79 +208,25 @@ def render_ranges(
     return files
 
 
-def _rust_use_bindings(line: str) -> list[str]:
-    """提取 Rust 顶层单路径、分组 use 与 extern crate 导入的本地绑定名。"""
-    single = re.fullmatch(
-        r'(?:pub(?:\([^)]*\))?\s+)?use[ \t]+(?:::)?(?:\w+::)*(\w+)(?:[ \t]+as[ \t]+(\w+))?[ \t]*;[ \t]*',
-        line,
-    )
-    if single:
-        return [single.group(2) or single.group(1)]
-    grouped = re.fullmatch(
-        r'(?:pub(?:\([^)]*\))?\s+)?use[ \t]+(?:::)?((?:\w+::)+)\{([^;{}]+)\}[ \t]*;[ \t]*',
-        line,
-    )
-    if grouped:
-        prefix_tail = grouped.group(1).rstrip(':').rsplit('::', 1)[-1]
-        names: list[str] = []
-        for part in grouped.group(2).split(','):
-            item = part.strip()
-            if not item or item == '*' or item.endswith('::*'):
-                continue
-            target, _, alias = item.partition(' as ')
-            target = target.strip()
-            if alias.strip():
-                names.append(alias.strip())
-            elif target == 'self':
-                names.append(prefix_tail)
-            else:
-                names.append(target.rsplit('::', 1)[-1])
-        return names
-    extern = re.fullmatch(r'extern[ \t]+crate[ \t]+(\w+)(?:[ \t]+as[ \t]+(\w+))?[ \t]*;[ \t]*', line)
-    return [extern.group(2) or extern.group(1)] if extern else []
-
-
-def _is_wildcard_import(line: str, language: str) -> bool:
-    if language == 'Java':
-        return bool(re.fullmatch(r'import[ \t]+(?:static[ \t]+)?(?:\w+\.)+\*[ \t]*;[ \t]*', line))
-    if language == 'Rust':
-        return bool(re.fullmatch(
-            r'(?:pub(?:\([^)]*\))?\s+)?use[ \t]+(?:::)?(?:\w+::)+(?:\*|\{[^;{}]*\*\})[ \t]*;[ \t]*',
-            line,
-        ))
-    return False
-
-
-def _required_import_lines(original: str, candidate: str, language: str) -> set[int]:
-    """从文件级显式导入和通配导入判断仍在使用的原文行，覆盖 Rust、Java 与 C# 别名导入。"""
+def _required_import_lines(file_imports: list[dict] | tuple[dict, ...], original: str, candidate: str, language: str) -> set[int]:
+    """从上游 getFileImports 结构化导入判断仍在使用的原文行。"""
     if language not in {'Rust', 'Java', 'C#'}:
         return set()
-    bindings: dict[str, list[int]] = {}
+    source_lines = original.splitlines()
+    bindings: dict[str, list[tuple[int, ...]]] = {}
     wildcards: set[int] = set()
-    preceding = ''
-    for line_no, line in enumerate(code_text(original, language).splitlines(), 1):
-        names: list[str] = []
-        if language == 'Rust' and not preceding.startswith('#['):
-            if _is_wildcard_import(line, language):
-                wildcards.add(line_no)
-            names = _rust_use_bindings(line)
-        elif language == 'Java':
-            if _is_wildcard_import(line, language):
-                wildcards.add(line_no)
-            else:
-                match = re.fullmatch(r'import[ \t]+(?:static[ \t]+)?(?:\w+\.)+(\w+)[ \t]*;[ \t]*', line)
-                if match:
-                    names = [match.group(1)]
-        elif language == 'C#':
-            match = re.fullmatch(r'(?:global[ \t]+)?using[ \t]+(\w+)[ \t]*=[ \t]*[^;]+;[ \t]*', line)
-            if match:
-                names = [match.group(1)]
-        for name in names:
-            bindings.setdefault(name, []).append(line_no)
-        if line.strip():
-            preceding = line.strip()
+    for entry in file_imports:
+        first, last = entry['startLine'], entry['endLine']
+        if language == 'Rust' and first > 1 and source_lines[first - 2].lstrip().startswith('#['):
+            continue
+        span = tuple(range(first, last + 1))
+        if any(binding['isWildcard'] for binding in entry['bindings']):
+            wildcards.update(span)
+        for binding in entry['bindings']:
+            if not binding['isWildcard']:
+                bindings.setdefault(binding['localName'], []).append(span)
     referenced = set(re.findall(r'(?<![\w:.])[A-Za-z_]\w*', code_text(candidate, language)))
-    required = {lines[0] for name, lines in bindings.items() if name in referenced and len(lines) == 1}
+    required = {line for name, spans in bindings.items() if name in referenced and len(spans) == 1 for line in spans[0]}
     if referenced:
         required.update(wildcards)
     return required
@@ -298,26 +245,30 @@ def _python_references(text, name):
     return references
 
 
-def _restore_python_imports(source: str, chunks: dict[int, str], file: str) -> None:
-    """按原位补回仍被引用且唯一匹配的顶层单行导入绑定。"""
+def _restore_python_imports(
+    source: str, chunks: dict[int, str], file: str, file_imports: list[dict] | tuple[dict, ...],
+) -> None:
+    """利用上游 getFileImports 结构化绑定按原位补回或裁剪顶层单行导入。"""
     candidate = ''.join(chunks[n] for n in sorted(chunks))
     references = _python_references(candidate, file)
     lines = source.splitlines(keepends=True)
     imports, ambiguous = {}, set()
     scope = symtable.symtable(source, file, 'exec')
-    for statement in python_statements(source):
-        tokens = [token.string for token in statement]
-        if 'import' not in tokens or tokens[:2] == ['from', '__future__']:
+    for entry in file_imports:
+        if entry['moduleSpecifier'] == '__future__':
             continue
-        first = statement[0]
-        line = first.start[0]
-        if first.start[1] == 0 and line == statement[-1].end[0]:
-            parts = import_bindings(lines[line - 1])
-            if parts:
-                imports[line] = parts
-                continue
-        # 复杂或条件导入可能重新绑定同名符号，交由模型选择。
-        ambiguous.update(references if '*' in tokens else tokens)
+        line = entry['startLine']
+        text = lines[line - 1]
+        if (line == entry['endLine'] and text.lstrip() == text
+                and not any(binding['isWildcard'] for binding in entry['bindings'])
+                and (parts := import_bindings(text))):
+            imports[line] = parts
+            continue
+        # 复杂、多行、条件或通配导入交由模型与原位快照控制。
+        if any(binding['isWildcard'] for binding in entry['bindings']):
+            ambiguous.update(references)
+        else:
+            ambiguous.update(binding['localName'] for binding in entry['bindings'])
     references.difference_update(ambiguous)
     occurrences = Counter(binding_name(binding) for parts in imports.values() for binding in parts[2])
     available = {name for name in references if occurrences[name] == 1 and not scope.lookup(name).is_assigned()}
@@ -333,11 +284,12 @@ def _restore_python_imports(source: str, chunks: dict[int, str], file: str) -> N
             chunks[line] = _import_line(lines[line - 1], parts, needed)
 
 
-def _future_imports(text):
-    if '__future__' not in text:
-        return []
-    return [tuple(token.string for token in statement) for statement in python_statements(text)
-            if [token.string for token in statement[:3]] == ['from', '__future__', 'import']]
+def _future_bindings(file_imports: list[dict] | tuple[dict, ...]) -> list[tuple]:
+    return [
+        (entry['source'].strip(), tuple((b['importedName'], b['localName']) for b in entry['bindings']))
+        for entry in file_imports
+        if entry['moduleSpecifier'] == '__future__'
+    ]
 
 
 def _validate_files(
@@ -392,10 +344,11 @@ def _validate_files(
         for item in source_items(text, constraints['language']):
             if not any(candidate == item for candidate in allowed):
                 raise ValueError('组装新增或重排了原文件之外的代码或导入绑定：' + name)
+        original_imports = analysis.get('imports', {}).get(name, ())
         if constraints['language'] in {'Rust', 'Java', 'C#'}:
             original_lines = original.splitlines()
             candidate_lines = set(text.splitlines())
-            imports = _required_import_lines(original, text, constraints['language'])
+            imports = _required_import_lines(original_imports, original, text, constraints['language'])
             missing = [f'{i}: {original_lines[i - 1].strip()}'
                        for i in sorted(imports) if original_lines[i - 1] not in candidate_lines]
             if missing:
@@ -407,8 +360,8 @@ def _validate_files(
             missing = sorted(binding_name(item[-1]) for item in before - after if binding_name(item[-1]) in retained)
             if missing:
                 raise ValueError(f'组装删除了保留代码仍引用的导入：{name} {missing}')
-            # 按逻辑行比对整个编译指令，覆盖带括号的多行导入。
-            if _future_imports(original) != _future_imports(text):
+            observed_imports = observed.get('imports', {}).get(name, ())
+            if _future_bindings(original_imports) != _future_bindings(observed_imports):
                 raise ValueError('组装删除或改变了原有编译指令：' + name)
     check_snapshot(analysis['snapshot'])
 

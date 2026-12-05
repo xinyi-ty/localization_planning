@@ -29,13 +29,9 @@ def unit_identity(unit):
 
 
 def is_test(node, source, file, language):
-    """优先使用上游 testIdentity；Java 多通配导入场景暂保留注解回退。"""
+    """按上游 testIdentity 识别测试用例。"""
     identity = node.get('testIdentity')
-    if isinstance(identity, dict):
-        return identity.get('role') == 'case'
-    if language == 'Java':
-        return bool(re.search(r'@(?:[\w.]+\.)?(?:Test|ParameterizedTest|RepeatedTest|TestFactory|TestTemplate)\b', source))
-    return False
+    return isinstance(identity, dict) and identity.get('role') == 'case'
 
 
 def import_bindings(line):
@@ -55,8 +51,8 @@ def binding_name(binding):
 
 
 def _collect_test_nodes(directories, root, files, language, graph):
-    """核对上游原文，收集公测用例、所属类型和辅助定义。"""
-    units, rows = [], []
+    """核对上游原文，收集公测用例、所属类型、文件导入与辅助定义。"""
+    units, rows, file_imports = [], [], {}
     for directory in directories:
         prefix = directory.relative_to(root)
         graph.prepare(directory, SDK_LANGUAGES[language])
@@ -64,9 +60,11 @@ def _collect_test_nodes(directories, root, files, language, graph):
         for file, record in files.items():
             if 'source' not in record or not Path(file).is_relative_to(prefix):
                 continue
-            content = graph.content(directory, file=Path(file).relative_to(prefix).as_posix())
+            relative = Path(file).relative_to(prefix).as_posix()
+            content = graph.content(directory, file=relative)
             if content['source'].lstrip('\ufeff') != record['source'].lstrip('\ufeff'):
                 raise ValueError('SOURCE_CHANGED：上游原文与公测快照不一致')
+            file_imports[file] = graph.file_imports(directory, relative)['imports']
         for node in nodes:
             file = (prefix / node['filePath']).as_posix()
             if file not in files or 'source' not in files[file]:
@@ -131,7 +129,7 @@ def _collect_test_nodes(directories, root, files, language, graph):
         if identity in seen:
             raise ValueError(f"公测三元定位键无法区分同名节点：{row['case']}")
         seen.add(identity)
-    return units, rows
+    return units, rows, file_imports
 
 
 def analyze_tests(
@@ -160,8 +158,9 @@ def analyze_tests(
         else:
             files[relative_path] = {'resource': True}
 
-    units, rows = _collect_test_nodes(directories, root, files, name, graph)
-    return {'language': name, 'cases': rows, 'units': units, 'files': files, 'snapshot': snapshot}
+    units, rows, file_imports = _collect_test_nodes(directories, root, files, name, graph)
+    return {'language': name, 'cases': rows, 'units': units, 'files': files,
+            'imports': file_imports, 'snapshot': snapshot}
 
 
 def indexed_test_key(graph: CodeGraph, project: Path, case: dict) -> tuple[Path, dict]:

@@ -5,15 +5,14 @@ from dataclasses import dataclass, field
 import logging
 from pathlib import Path
 import re
-import tokenize
 from typing import TYPE_CHECKING
 
 from .config import SDK_LANGUAGES, files_under
 from .codegraph import CodeGraph, IndexIdentity, index_identity, index_key, symbol_identity
+from .file_context import create_snapshot, check_snapshot, code_text
+from .source_dependencies import collect_file_dependencies, collect_python_dependencies
 
 logger = logging.getLogger(__name__)
-from .file_context import create_snapshot, check_snapshot, python_statements, code_text
-from .source_dependencies import collect_file_dependencies, collect_python_dependencies
 
 if TYPE_CHECKING:
     from .api import Localization
@@ -27,7 +26,7 @@ class _SourceLookup:
     graph: CodeGraph
     contents: dict[IndexIdentity, dict]
     sources: dict[str, str] = field(default_factory=dict)
-    python_lines: dict[str, list[list[tokenize.TokenInfo]]] = field(default_factory=dict)
+    imports_by_file: dict[str, list[dict]] = field(default_factory=dict)
     symbols_by_file: dict[str, dict] = field(default_factory=dict)
 
     def source(self, file: str) -> str:
@@ -37,15 +36,6 @@ class _SourceLookup:
                 raise ValueError('上游源码文件越界：' + file)
             self.sources[file] = path.read_bytes().decode('utf-8-sig')
         return self.sources[file]
-
-    def statements(self, file: str) -> list[list[tokenize.TokenInfo]]:
-        if file not in self.python_lines:
-            source = self.source(file)
-            try:
-                self.python_lines[file] = python_statements(source)
-            except (tokenize.TokenError, IndentationError) as exc:
-                raise ValueError('无法确认 Python 源码逻辑行：' + file) from exc
-        return self.python_lines[file]
 
     def content(self, key: dict) -> dict:
         identity = index_identity(key)
@@ -61,6 +51,11 @@ class _SourceLookup:
             'getDependencies', self.root, level='file', input={'kind': 'file', 'filePath': file},
         )
         return {row['filePath'] for row in response.get('dependencies', [])}
+
+    def file_imports(self, file: str) -> list[dict]:
+        if file not in self.imports_by_file:
+            self.imports_by_file[file] = self.graph.file_imports(self.root, file)['imports']
+        return self.imports_by_file[file]
 
     def file_symbols(self, file: str) -> dict:
         if file not in self.symbols_by_file:
@@ -116,11 +111,14 @@ def extract_source(service: "Localization", project: dict, functions: list[dict]
 
         if language == 'Python':
             file_candidates, file_ranges, external = collect_python_dependencies(
-                spans, selector['name'], project_files, lookup.statements, lookup.source, lookup.content)
+                spans, selector['name'], project_files,
+                source=lookup.source, file_imports=lookup.file_imports, file_symbols=lookup.file_symbols,
+            )
         else:
             file_candidates, file_ranges, external = collect_file_dependencies(
-                spans, selector['name'], language, project_files, nodes, identifiers, function_references,
-                source=lookup.source, owning_unit=lookup.owning_unit, dependency_files=lookup.dependency_files,
+                spans, selector['name'], language, nodes, identifiers, function_references,
+                owning_unit=lookup.owning_unit, dependency_files=lookup.dependency_files,
+                file_imports=lookup.file_imports,
             )
         candidates.update(file_candidates)
         dependency_ranges.update(file_ranges)

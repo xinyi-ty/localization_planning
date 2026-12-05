@@ -72,9 +72,8 @@ def expected_tests(
                 elif not parts:
                     raise ValueError(f"上游未返回测试类的完整限定名：{file}:{line}")
                 elif language == "Java":
-                    original = (original_tests / file).read_text(encoding="utf-8-sig")
-                    package_match = re.search(r"(?m)^\s*package\s+([\w.]+)\s*;", original)
-                    package = package_match[1] if package_match else None
+                    containers = graph.location(origin, indexed_key)["containers"]
+                    package = next((c["name"] for c in containers if c["kind"] == "namespace"), None)
                     key = (_java_classname(qualified, package), name)
                 else:
                     # C#：CLR 嵌套类在 TRX 中用 + 连接，双方统一用 . 对齐。
