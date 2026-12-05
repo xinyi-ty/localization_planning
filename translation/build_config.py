@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 import re
+import tomllib
 
 from localization.file_context import code_text
 
@@ -124,8 +125,26 @@ def rust_modules(cases: list[dict]) -> dict[str, str]:
             for index, name in enumerate(sorted({case["filePath"] for case in cases}))}
 
 
-def infer_rust_library(repository: str, test_roots: list[Path]) -> str:
-    """根据全量公测中的仓库名绑定确定跨批次共用的 Rust 库名。"""
+def _manifest_rust_library(project_root: Path | None, test_roots: list[Path]) -> str | None:
+    """从原目标工程的 Cargo.toml 读取真实库名（[lib].name 优先，其次 [package].name）。"""
+    roots = [project_root] if project_root is not None else [root.parent for root in test_roots]
+    for root in roots:
+        manifest = root / 'Cargo.toml'
+        if not manifest.is_file():
+            continue
+        data = tomllib.loads(manifest.read_text(encoding='utf-8'))
+        name = (data.get('lib') or {}).get('name') or (data.get('package') or {}).get('name')
+        if isinstance(name, str) and name.strip():
+            return name.strip().replace('-', '_')
+    return None
+
+
+def infer_rust_library(
+    repository: str, test_roots: list[Path], *, project_root: Path | None = None,
+) -> str:
+    """优先读取原 Cargo.toml 中的 Rust 库名，缺失时再按全量公测中的仓库名绑定推断。"""
+    if (manifest_name := _manifest_rust_library(project_root, test_roots)):
+        return manifest_name
     imports: dict[str, set[Path]] = {}
     local_modules: set[str] = set()
     for root in test_roots:

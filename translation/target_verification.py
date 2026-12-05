@@ -206,9 +206,14 @@ def run_target_tests(
 
     observed: Counter[TestIdentity] = Counter(key for key, _ in results)
     failed = {key for key, passed in results if not passed}
-    if not results or observed != expected or failed:
+    if language == "Rust":
         missing = sorted((expected - observed).elements())
         extra = sorted((observed - expected).elements())
+    else:
+        # Python/C++/Java/C# 的参数化测试会展开多条同键实例，预期按单用例计数，因此只核对身份集合。
+        missing = sorted(set(expected) - set(observed))
+        extra = sorted(set(observed) - set(expected))
+    if not results or missing or extra or failed:
         raise RuntimeError(
             f"公测报告未通过：缺少 {missing}，额外 {extra}，失败或跳过 {sorted(failed)}，详见 {log}"
         )

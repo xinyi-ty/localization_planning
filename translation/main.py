@@ -90,7 +90,7 @@ def run_repository(config: dict) -> dict:
         rust_library = None
         if locator.target == "Rust":
             phase = "确认 Rust 库名"
-            rust_library = infer_rust_library(repo_name, test_roots)
+            rust_library = infer_rust_library(repo_name, test_roots, project_root=paths.original_tests)
 
         # 3. 按批准备输入、翻译、验收和发布。
         cumulative_cases: list[dict] = []
@@ -119,17 +119,20 @@ def run_repository(config: dict) -> dict:
                 located = {"source_functions": functions, "source_ranges": ranges}
             else:
                 located = None
+            def _defer(mode: str, extra: dict | None = None) -> None:
+                pending_cases.extend(new_cases)
+                batch_summary.update(mode=mode, mapping="no_confirmed_functions", **(extra or {}))
+                write_summary(batch_logs / "summary.json", {
+                    **batch_summary, "status": "deferred", "stage": phase,
+                })
+                summary["batches"][number] = "deferred"
+                write_summary(logs / "summary.json", summary)
+
             if located is None:
                 if summary["last_passed_batch"] is None:
                     if number == last_batch:
                         raise ValueError(f"{repo_name} 第 {number} 批映射未返回源函数，尚无已通过的译文")
-                    pending_cases.extend(new_cases)
-                    batch_summary.update(mode="defer_until_first_mapping", mapping="no_confirmed_functions")
-                    write_summary(batch_logs / "summary.json", {
-                        **batch_summary, "status": "deferred", "stage": phase,
-                    })
-                    summary["batches"][number] = "deferred"
-                    write_summary(logs / "summary.json", summary)
+                    _defer("defer_until_first_mapping")
                     continue
                 batch_summary.update(mode="reuse_previous", mapping="no_confirmed_functions",
                                      generated_files=[], implemented=[])
@@ -174,9 +177,16 @@ def run_repository(config: dict) -> dict:
                 batch_summary.update(translation)
 
             phase = "累计公测验证"
-            tested = run_target_tests(
-                locator.target, cumulative_cases, paths.original_tests, candidate, batch_logs, locator.graph,
-            )
+            try:
+                tested = run_target_tests(
+                    locator.target, cumulative_cases, paths.original_tests, candidate, batch_logs, locator.graph,
+                )
+            except RuntimeError as exc:
+                # 后续无映射批次若因引用尚未翻译的新符号导致复用公测失败，且仍有后续批次时延后合并翻译。
+                if located is None and number < last_batch:
+                    _defer("defer_reuse_failure", {"reuse_error": str(exc)})
+                    continue
+                raise
             batch_summary.update(tested)
 
             phase = "发布本批结果"
