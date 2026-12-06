@@ -25,7 +25,7 @@ Return one JSON object containing exactly files, missing, and implemented.
 - missing is a list of specific requirements that cannot be implemented with the supplied evidence. Return an empty list when the batch is complete. Do not use it for target-test conventions absent from the source: those are implementable from the tests themselves and must appear in files.
 - implemented is a list of exact three-field source keys (filePath, name, startLine) copied from source_entries. Include only entries actually implemented for this batch. Using an already existing implementation is valid when its behavior is present. Do not claim other methods merely because they appear in a source block.
 
-Return the JSON object alone. Omit Markdown fences and explanatory text. In files, encode plain source code as JSON strings without code fences."""
+Return the JSON object alone. Omit Markdown fences and explanatory text. In files, encode plain source code as JSON strings without code fences. Escape every double quote (") and backslash (\\) inside JSON string values as \\" and \\\\."""
 
 
 LATER_BATCH_PROMPT = """INCREMENTAL UPDATE
@@ -50,7 +50,7 @@ REPAIR PROTOCOL
 5. Keep every behavior that already works. Change only what the diagnostics require, and return the full updated content of each file you change.
 6. Do not silence a diagnostic by deleting the tested behavior, weakening a check, or hard-coding an expected value.
 
-Return the same JSON object as before, containing exactly files, missing, and implemented. missing must be an empty list: the diagnostics already state what is wrong, and every one of them is fixable from the supplied evidence. Report the same implemented entries unless a diagnostic shows an entry was implemented incorrectly."""
+Return the same JSON object as before, containing exactly files, missing, and implemented. missing must be an empty list: the diagnostics already state what is wrong, and every one of them is fixable from the supplied evidence. Report the same implemented entries unless a diagnostic shows an entry was implemented incorrectly. Escape every double quote (") and backslash (\\) inside JSON string values as \\" and \\\\."""
 
 
 def build_repair_messages(context: dict, build_files: dict[str, str],
@@ -68,11 +68,11 @@ def build_repair_messages(context: dict, build_files: dict[str, str],
 
 
 LANGUAGE_GUIDANCE = {
-    "Python": "Resolve package imports as pytest will. Match the module names and object names used by the tests.",
-    "Java": "Match Maven source roots, package declarations, and public type names to the tests. Place implementation .java files under src/main/java.",
-    "C#": "Match namespaces, access modifiers, and method signatures. Place implementation .cs files under src.",
-    "C++": "Keep headers and implementations consistent. Place C++ sources under src and headers under src or include. Check include paths, namespace, signatures, linkage, and do not define a global main() that conflicts with GTest::gtest_main.",
-    "Rust": "Use the crate name from Cargo.toml. Place implementation .rs files under src (with src/lib.rs as the library root) and expose the required types, functions, and modules from the library.",
+    "Python": "Resolve package imports as pytest will. Match the exact module exports, class/function names, and attribute/method casing used by the tests (do not rename camelCase names like isPlaying to snake_case when tests access isPlaying), and use default parameters when tests call overloaded zero-arg or variadic signatures.",
+    "Java": "Match Maven source roots, package declarations, and public type names to the tests. Place implementation .java files under src/main/java. Never import external packages not declared in pom.xml (such as org.json); escape regex and string literal backslashes properly.",
+    "C#": "Match namespaces, access modifiers, generic type parameters, and override/virtual signatures to the tests. Place implementation .cs files under src. Never copy Java-only classes (such as ThreadGroup) and ensure valid C# string escape sequences.",
+    "C++": "Keep headers and implementations consistent. Place C++ sources under src and headers under src or include. Check include paths, namespace, signatures, linkage, avoid nonexistent std::setenv or operator[] on std::any, and do not define a global main() that conflicts with GTest::gtest_main.",
+    "Rust": "Use the crate name from Cargo.toml. Place implementation .rs files under src (with src/lib.rs as the library root), declare all test-imported modules/structs/enums/functions as pub, import standard library types explicitly (such as use std::collections::HashMap;), and never import external crates not declared in Cargo.toml (such as base64 or fernet).",
 }
 
 def build_translation_messages(context: dict, build_files: dict[str, str]) -> list[dict[str, str]]:

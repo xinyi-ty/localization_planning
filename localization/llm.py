@@ -127,7 +127,8 @@ def json_response(response: dict, *, expected: type[dict] | type[list] = dict) -
             content = json.loads(raw_text, object_pairs_hook=_json_object)
         except json.JSONDecodeError as exc:
             snippet = raw_text[max(0, exc.pos - 40):exc.pos + 40].replace('\n', '\\n')
-            raise ReplyFormatError(f'模型JSON格式无效：{exc}；出错位置附近：{snippet!r}') from exc
+            raw_hint = r'；注意 Rust 原始字符串 r#"..."# 写在 JSON 字符串值内时，其中的双引号同样必须转义为 r#\"...\"#' if 'r#"' in snippet else ''
+            raise ReplyFormatError(f'模型JSON格式无效：{exc}；出错位置附近：{snippet!r}（若代码字符串内包含双引号 " 或反斜杠 \\，请转义为 \\" 和 \\\\）{raw_hint}') from exc
     if not isinstance(content, expected):
         raise ReplyFormatError('模型须返回JSON对象' if expected is dict else '模型须返回JSON数组')
     return content

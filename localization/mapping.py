@@ -35,6 +35,8 @@ CHUNK_OVERLAP = 256
 SOURCE_TEST_LIMIT = 3
 SYMBOL_BONUS_LIMIT = 2
 EVIDENCE_LINE_LIMIT = 3
+DIRECT_BUSINESS_LIMIT = 5
+DIRECT_FALLBACK_LIMIT = 3
 COMMON_SYMBOLS = {
     'test', 'assert', 'true', 'false', 'none', 'null', 'self', 'this', 'super',
     'class', 'struct', 'interface', 'public', 'private', 'protected', 'static', 'void',
@@ -166,6 +168,7 @@ def _query_symbols(context: str) -> set[str]:
 def _rank_with_symbol_bonus(
     query_vectors: torch.Tensor, documents: dict, functions: list[dict],
     query_symbols: set[str], entry_symbols: dict[int, set[str]],
+    *, limit: int = SOURCE_TEST_LIMIT,
 ) -> list[dict]:
     """保留向量前 top_k，并按目标公测符号名命中补充少量高相关候选。"""
     similarities = (query_vectors @ documents['vectors'].T).amax(dim=0)
@@ -174,13 +177,69 @@ def _rank_with_symbol_bonus(
         scores[owner] = max(scores.get(owner, -1.0), score)
     ordered = sorted(scores, key=lambda i: (-scores[i], functions[i]['key']['filePath'],
                                            functions[i]['key']['startLine'], functions[i]['key']['name']))
-    selected = ordered[:SOURCE_TEST_LIMIT]
+    selected = ordered[:limit]
     if query_symbols:
         picked = set(selected)
-        bonus = [i for i in ordered[SOURCE_TEST_LIMIT:]
+        bonus = [i for i in ordered[limit:]
                  if i not in picked and (entry_symbols.get(i, set()) & query_symbols)]
         selected.extend(bonus[:SYMBOL_BONUS_LIMIT])
     return [{**functions[i]['key'], 'score': round(scores[i], 6)} for i in selected]
+
+
+def _business_symbol_tokens(record: dict) -> set[str]:
+    """提取业务函数名称及限定名中的有效符号词，用于直接召回加权。"""
+    tokens: set[str] = set()
+    raw_names = [record['key']['name']]
+    qualified = record['node'].get('qualifiedName') or ''
+    if qualified:
+        raw_names.extend(re.split(r'::|\.', qualified))
+    for name in raw_names:
+        canonical = _canonical_symbol(name)
+        if len(canonical) >= 3 and canonical not in COMMON_SYMBOLS:
+            tokens.add(canonical)
+    return tokens
+
+
+def _direct_business_fallback(
+    batch_no: int,
+    ref: dict,
+    context: str,
+    query_vectors: torch.Tensor,
+    query_symbols: set[str],
+    business_pool: list[dict],
+    business_symbols: dict[int, set[str]],
+    get_business_docs: Callable[[], dict],
+    records: dict[IndexIdentity, dict],
+    source_language: str,
+    target_language: str,
+) -> list[dict]:
+    """当原测试无可用调用边或缺失原测试时，直接按向量与符号召回业务函数并核验。"""
+    if not business_pool:
+        return []
+    ranked = _rank_with_symbol_bonus(
+        query_vectors, get_business_docs(), business_pool, query_symbols,
+        business_symbols, limit=DIRECT_BUSINESS_LIMIT,
+    )
+    candidates = [records[index_identity(row)]['key'] for row in ranked]
+    logger.warning('原语言测试无业务调用边，启用业务函数直召回 batch=%s case=%s candidates=%s',
+                   batch_no, ref, candidates)
+    confirmed = verify_candidates(ref, context, candidates, records, source_language, target_language, [])
+    if confirmed:
+        return confirmed
+    direct_hits = [
+        candidate for candidate, hits in zip(candidates, _direct_call_evidence(context, candidates))
+        if hits
+    ]
+    if direct_hits:
+        picked = direct_hits[:DIRECT_FALLBACK_LIMIT]
+        logger.warning('业务函数直召回核验未确认，按同名调用证据保底 batch=%s case=%s picked=%s',
+                       batch_no, ref, picked)
+        return picked
+    if ranked and float(ranked[0].get('score', 0.0)) >= SOURCE_TEST_FALLBACK_MIN_SCORE:
+        logger.warning('业务函数直召回核验未确认，按最高分 %.3f 保底采用 Top-1 batch=%s case=%s candidate=%s',
+                       float(ranked[0]['score']), batch_no, ref, candidates[0])
+        return [candidates[0]]
+    return []
 
 
 def _is_constructor_member(item: dict, type_name: str, language: str) -> bool:
@@ -543,13 +602,14 @@ def _map_case(
     business_functions: Callable[[IndexIdentity], tuple[list[dict], list[dict]]],
     source_language: str,
     target_language: str,
+    direct_fallback: Callable[[], list[dict]] | None = None,
 ) -> list[dict]:
     """按原测试的业务调用候选，确认目标测试实际覆盖的源函数。"""
     results = [business_functions(index_identity(test)) for test in shortlist]
     entry_sets = [{index_identity(r['key']) for r in items} for items, _ in results]
     if not any(entry_sets):
         logger.warning('原语言测试未定位到候选业务函数 case=%s source_tests=%s', ref, shortlist)
-        return []
+        return direct_fallback() if direct_fallback is not None else []
     # 候选测试导向不同业务入口时，再调用模型复核测试匹配结果。
     matches = shortlist[:1]
     if any(keys != entry_sets[0] for keys in entry_sets[1:]):
@@ -580,12 +640,21 @@ def map_tests(
 
     inventory = service._source_analysis(project)
     originals = source_tests(inventory, service.source)
-    if not originals:
+    records = {index_identity(record['key']): record for record in inventory['functions']}
+    test_files = {record['key']['filePath'] for record in originals}
+    business_pool = [
+        record for record in inventory['functions']
+        if record['key']['filePath'] not in test_files
+        and not is_test_file(PurePosixPath(record['key']['filePath']))
+        and record['source'].strip()
+        and not record['node'].get('isAbstract')
+    ]
+    if not originals and not business_pool:
         logger.warning('映射未识别到原语言测试 root=%s', inventory['root'])
         check_snapshot(analysis['snapshot'])
         return {batch_no: [] for batch_no in batches}
-    records = {index_identity(record['key']): record for record in inventory['functions']}
-    test_files = {record['key']['filePath'] for record in originals}
+    if not originals:
+        logger.warning('映射未识别到原语言测试，启用业务函数直召回 root=%s', inventory['root'])
     root = Path(inventory['root'])
     symbols_cache: dict[str, list[dict]] = {}
 
@@ -603,7 +672,16 @@ def map_tests(
         settings = service.config['mapping']
         service._embedding_model = JinaEmbeddings(settings['model_path'], settings=settings)
     encoder = service._embedding_model
-    test_documents = encoder.encode([record['source'] for record in usable], query=False)
+    test_documents = encoder.encode([record['source'] for record in usable], query=False) if usable else None
+    business_documents: dict | None = None
+
+    def get_business_docs() -> dict:
+        nonlocal business_documents
+        if business_documents is None:
+            business_documents = encoder.encode([record['source'] for record in business_pool], query=False)
+        return business_documents
+
+    business_symbols = {index: _business_symbol_tokens(record) for index, record in enumerate(business_pool)}
     queries = [test_context(analysis, cases[identity], service.graph) for identity in identities]
     encoded_queries = encoder.encode(queries, query=True)
     query_indices = {identity: index for index, identity in enumerate(identities)}
@@ -626,20 +704,30 @@ def map_tests(
             vectors = encoded_queries['vectors'][
                 [i for i, owner in enumerate(encoded_queries['owners']) if owner == index]
             ]
-            shortlist = _rank_with_symbol_bonus(
-                vectors, test_documents, usable, _query_symbols(queries[index]), entry_symbols,
+            q_symbols = _query_symbols(queries[index])
+            direct_fallback = lambda: _direct_business_fallback(
+                batch_no, ref, queries[index], vectors, q_symbols, business_pool,
+                business_symbols, get_business_docs, records, service.source, service.target,
             )
             check_snapshot(analysis['snapshot'])
             check_snapshot(inventory['snapshot'])
-            matches = _map_case(
-                batch_no, ref, queries[index], shortlist, records, business_functions,
-                service.source, service.target,
-            )
+            if test_documents is None:
+                matches = direct_fallback()
+            else:
+                shortlist = _rank_with_symbol_bonus(
+                    vectors, test_documents, usable, q_symbols, entry_symbols,
+                )
+                matches = _map_case(
+                    batch_no, ref, queries[index], shortlist, records, business_functions,
+                    service.source, service.target, direct_fallback=direct_fallback,
+                )
             selected.update((index_identity(key), key) for key in matches)
+        unique_keys = {}
         for key in selected.values():
             if public_counts[symbol_identity(key)] > 1:
                 raise ValueError(f'业务入口的三元定位键无法区分同名节点：{symbol_key(key)}')
-        mapped[batch_no] = [symbol_key(key) for key in selected.values()]
+            unique_keys.setdefault(symbol_identity(key), symbol_key(key))
+        mapped[batch_no] = list(unique_keys.values())
     check_snapshot(analysis['snapshot'])
     check_snapshot(inventory['snapshot'])
     return mapped

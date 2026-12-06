@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 import json
+import logging
 from pathlib import Path, PurePosixPath
 import re
 from urllib.error import HTTPError
@@ -14,7 +15,9 @@ from .system_prompt import build_repair_messages, build_translation_messages
 from .target_project import PublishedTranslation
 
 
+logger = logging.getLogger(__name__)
 MAX_RESOURCE_TEXT_BYTES = 16_384
+MAX_SOURCE_CONTEXT_CHARS = 60_000
 
 # 输出范围与对应的测试构建配置一致。Python 模块可以位于根目录或包目录。
 SOURCE_LAYOUTS = {
@@ -27,31 +30,77 @@ SOURCE_LAYOUTS = {
 }
 
 
-def source_blocks(source_root: Path, ranges: dict, language: str) -> list[dict]:
-    """按文件、行号带出入口与项目内依赖原文，合并重叠片段。"""
-    intervals = {}
-    for row in [*ranges["entry_units"], *ranges["dependencies"]["project"]]:
-        key = symbol_key(row)
-        end = row["endLine"]
-        if type(end) is not int or end < key["startLine"]:
-            raise ValueError(f"源码行范围无效：{row}")
-        intervals.setdefault(key["filePath"], []).append((key["startLine"], end))
-
-    blocks = []
-    for name, spans in sorted(intervals.items()):
+def _validated_span(
+    row: dict, source_root: Path, language: str, file_lines: dict[str, list[str]],
+) -> tuple[str, int, int]:
+    """校验单条源码范围并缓存对应文件行序列。"""
+    key = symbol_key(row)
+    name, first, last = key["filePath"], key["startLine"], row["endLine"]
+    if type(last) is not int or last < first:
+        raise ValueError(f"源码行范围无效：{row}")
+    if name not in file_lines:
         path = (source_root / name).resolve(strict=True)
         if not path.is_relative_to(source_root):
             raise ValueError(f"源码路径越过源工程：{name}")
-        lines = SourceText(path.read_bytes(), language == "Python").text.splitlines(keepends=True)
-        merged = []
-        for first, last in sorted(spans):
-            if last > len(lines):
-                raise ValueError(f"源码行范围越界：{name}:{first}-{last}")
-            if merged and first <= merged[-1][1]:
-                merged[-1][1] = max(merged[-1][1], last)
-            else:
-                merged.append([first, last])
-        for first, last in merged:
+        file_lines[name] = SourceText(path.read_bytes(), language == "Python").text.splitlines(keepends=True)
+    if last > len(file_lines[name]):
+        raise ValueError(f"源码行范围越界：{name}:{first}-{last}")
+    return name, first, last
+
+
+def _merge_spans(spans: list[tuple[int, int]]) -> list[list[int]]:
+    """按起始行排序并合并重叠区间。"""
+    merged: list[list[int]] = []
+    for first, last in sorted(spans):
+        if merged and first <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], last)
+        else:
+            merged.append([first, last])
+    return merged
+
+
+def source_blocks(
+    source_root: Path, ranges: dict, language: str, *, max_chars: int = MAX_SOURCE_CONTEXT_CHARS,
+) -> list[dict]:
+    """按文件、行号带出入口与项目内依赖原文；超预算时优先保留入口并裁剪依赖。"""
+    file_lines: dict[str, list[str]] = {}
+    entry_spans = [_validated_span(row, source_root, language, file_lines) for row in ranges["entry_units"]]
+    dep_spans = [_validated_span(row, source_root, language, file_lines) for row in ranges["dependencies"]["project"]]
+
+    kept_by_file: dict[str, list[tuple[int, int]]] = {}
+    for name, first, last in entry_spans:
+        kept_by_file.setdefault(name, []).append((first, last))
+    for name, spans in list(kept_by_file.items()):
+        kept_by_file[name] = [tuple(pair) for pair in _merge_spans(spans)]
+
+    used_chars = sum(
+        len("".join(file_lines[name][first - 1:last]))
+        for name, spans in kept_by_file.items()
+        for first, last in spans
+    )
+    dropped = 0
+    for name, first, last in dep_spans:
+        existing = kept_by_file.get(name, [])
+        if any(s <= first and last <= e for s, e in existing):
+            continue
+        added_chars = sum(
+            len(file_lines[name][line - 1])
+            for line in range(first, last + 1)
+            if not any(s <= line <= e for s, e in existing)
+        )
+        if used_chars + added_chars > max_chars:
+            dropped += 1
+            continue
+        kept_by_file[name] = [tuple(pair) for pair in _merge_spans([*existing, (first, last)])]
+        used_chars += added_chars
+
+    if dropped:
+        logger.warning("源码上下文超出 %d 字符预算，已裁剪 %d 个项目依赖片段", max_chars, dropped)
+
+    blocks = []
+    for name, spans in sorted(kept_by_file.items()):
+        lines = file_lines[name]
+        for first, last in spans:
             blocks.append({"filePath": name, "startLine": first, "endLine": last,
                            "source": "".join(lines[first - 1:last])})
     return blocks
@@ -133,18 +182,23 @@ def validated_files(
     if not isinstance(implemented, list):
         raise ReplyFormatError("implemented 须为源函数定位键列表")
     known_entries = {symbol_identity(key) for key in entries}
-    confirmed = set()
+    confirmed, valid_implemented, ignored = set(), [], []
     for item in implemented:
         if (not isinstance(item, dict) or set(item) != {"name", "filePath", "startLine"}
                 or not isinstance(item["name"], str) or not isinstance(item["filePath"], str)
                 or type(item["startLine"]) is not int):
-            raise ReplyFormatError(f"implemented 项须包含 filePath、name 和整数 startLine：{item}")
+            ignored.append(item)
+            continue
         key = symbol_key(item)
         identity = symbol_identity(key)
         if identity not in known_entries or identity in confirmed:
-            raise ReplyFormatError(f"已实现项不是本批待实现的唯一源函数定位键：{item}")
+            ignored.append(item)
+            continue
         confirmed.add(identity)
-    return produced, implemented
+        valid_implemented.append(key)
+    if ignored:
+        logger.warning("第 %s 批翻译回复包含无效或重复 implemented 项，已忽略：%s", number, ignored)
+    return produced, valid_implemented
 
 
 def _batch_context(
@@ -291,11 +345,6 @@ def translate_repair(
     messages = build_repair_messages(context, build_files, produced, diagnostics)
     # 修正轮的诊断已明确指出问题，模型仍把符号名塞进 missing 时按格式错误重试，
     # 而不是让 validated_files 的硬失败终止整仓。
-    def validate(response: dict) -> tuple[dict[Path, bytes], list[dict]]:
-        files, implemented = validated_files(
-            response, project, batch["target_language"], batch["batch"], entries, produced)
-        return files, implemented
-
     def reject_missing(response: dict) -> None:
         payload = json_response(response)
         if isinstance(payload.get("missing"), list) and payload["missing"]:

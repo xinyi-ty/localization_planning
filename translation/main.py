@@ -160,6 +160,8 @@ def run_repository(config: dict) -> dict:
             batch_summary["build_config"] = {"files": list(build_files)}
             if rust_library is not None:
                 batch_summary["build_config"]["rust_library"] = rust_library
+            batch_input: dict | None = None
+            target_dependencies: list[dict] = []
             if located is not None:
                 phase = "查询已有目标依赖"
                 target_dependencies = (
@@ -190,7 +192,7 @@ def run_repository(config: dict) -> dict:
             repair_round = 0
             deferred_reuse = None
             while True:
-                if located is not None:
+                if batch_input is not None:
                     phase = "编译探测"
                     diagnostics = probe_compilation(
                         locator.target, cumulative_cases, candidate, batch_logs,
@@ -214,14 +216,22 @@ def run_repository(config: dict) -> dict:
                     )
                     break
                 except RuntimeError as exc:
-                    if located is None:
-                        if number < last_batch:
-                            deferred_reuse = str(exc)
-                            break
-                        raise
+                    if located is None and number < last_batch:
+                        deferred_reuse = str(exc)
+                        break
                     diagnostics = getattr(exc, "repair_diagnostics", None) or getattr(exc, "contract_diagnostics", None)
                     if not diagnostics or repair_round >= MAX_REPAIR_ROUNDS:
                         raise
+                    if batch_input is None:
+                        batch_input = {
+                            "repository": repo_name, "batch": number, "source_root": paths.source,
+                            "source_language": locator.source, "target_language": locator.target,
+                            "new_cases": effective_new_cases,
+                            "source_functions": [],
+                            "source_ranges": {"entry_units": [], "dependencies": {"project": [], "external": []}},
+                        }
+                        target_dependencies = []
+                        batch_summary["mode"] = "reuse_previous_repaired"
                     repair_round += 1
                     phase = f"测试诊断修正 {repair_round}"
                     translation = translate_repair(
