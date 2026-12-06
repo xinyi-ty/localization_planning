@@ -113,6 +113,5 @@ def plan_tests(analysis: dict, graph: CodeGraph) -> dict[int, list[dict]]:
     except (ValueError, OSError) as exc:
         logger.error('纯LLM分批失败：%s', exc)
         raise
-    check_snapshot(analysis['snapshot'])
     logger.info('纯LLM分批完成，用量：%s', response.get('usage'))
     return result

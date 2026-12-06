@@ -1,6 +1,7 @@
 """从项目配置逐批翻译一个仓库，运行累计 Docker 公测。"""
 
 import argparse
+from collections.abc import Callable
 from dataclasses import dataclass
 import json
 import logging
@@ -33,6 +34,118 @@ MAX_REPAIR_ROUNDS = 2
 
 def write_summary(path: Path, summary: dict) -> None:
     path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _record_deferred_batch(
+    new_cases: list[dict],
+    pending_cases: list[dict],
+    batch_summary: dict,
+    summary: dict,
+    batch_logs: Path,
+    logs: Path,
+    number: int,
+    phase: str,
+    mode: str,
+    extra: dict | None = None,
+) -> None:
+    """登记推迟批次并把未确认用例并入后续批次的累计映射清单。"""
+    pending_cases.extend(new_cases)
+    batch_summary.update(mode=mode, mapping="no_confirmed_functions", **(extra or {}))
+    write_summary(batch_logs / "summary.json", {**batch_summary, "status": "deferred", "stage": phase})
+    summary["batches"][number] = "deferred"
+    write_summary(logs / "summary.json", summary)
+
+
+def _locate_batch_work(
+    locator: Localization,
+    repo_name: str,
+    number: int,
+    effective_new_cases: list[dict],
+    last_passed_batch: int | None,
+    last_batch: int,
+    batch_summary: dict,
+) -> dict | None:
+    """执行本批映射与源码切片；无确认入口时在末批显式失败，其余交由上层推迟或复用。"""
+    functions = locator.map_tests(repo_name, {number: effective_new_cases})[number]
+    if functions:
+        ranges = locator.extract_source(repo_name, functions)
+        if not ranges.get("entry_units"):
+            raise ValueError(f"{repo_name} 第 {number} 批源码获取未返回入口范围")
+        return {"source_functions": functions, "source_ranges": ranges}
+    if last_passed_batch is None and number == last_batch:
+        raise ValueError(f"{repo_name} 第 {number} 批映射未返回源函数，尚无已通过的译文")
+    if last_passed_batch is not None:
+        batch_summary.update(mode="reuse_previous", mapping="no_confirmed_functions",
+                             generated_files=[], implemented=[])
+    return None
+
+
+def _verify_and_repair_batch(
+    locator: Localization,
+    paths: RepositoryPaths,
+    repo_name: str,
+    number: int,
+    last_batch: int,
+    cumulative_cases: list[dict],
+    effective_new_cases: list[dict],
+    candidate: Path,
+    test_paths: list[Path],
+    build_files: dict[str, str],
+    batch_logs: Path,
+    published: PublishedTranslation,
+    batch_input: dict | None,
+    target_dependencies: list[dict],
+    batch_summary: dict,
+    set_phase: Callable[[str], None],
+) -> tuple[dict | None, str | None]:
+    """执行编译探测、累计公测与诊断修复循环；中间批复用失败时返回推迟原因。"""
+    has_translation = batch_input is not None
+    repair_round = 0
+    while True:
+        if has_translation or repair_round > 0:
+            set_phase("编译探测")
+            diagnostics = probe_compilation(locator.target, cumulative_cases, candidate, batch_logs)
+            if diagnostics and repair_round < MAX_REPAIR_ROUNDS:
+                repair_round += 1
+                set_phase(f"编译诊断修正 {repair_round}")
+                translation = translate_repair(
+                    batch_input, candidate, test_paths, build_files, batch_logs,
+                    published, target_dependencies, diagnostics, repair_round,
+                )
+                batch_summary["repairs"] = batch_summary.get("repairs", 0) + 1
+                batch_summary.update(translation)
+                continue
+
+        set_phase("累计公测验证")
+        try:
+            return run_target_tests(
+                locator.target, cumulative_cases, paths.original_tests, candidate,
+                batch_logs, locator.graph,
+            ), None
+        except RuntimeError as exc:
+            if not has_translation and number < last_batch:
+                return None, str(exc)
+            diagnostics = getattr(exc, "repair_diagnostics", None)
+            if not diagnostics or repair_round >= MAX_REPAIR_ROUNDS:
+                raise
+            if batch_input is None:
+                batch_input = {
+                    "repository": repo_name, "batch": number, "source_root": paths.source,
+                    "source_language": locator.source, "target_language": locator.target,
+                    "new_cases": effective_new_cases,
+                    "source_functions": [],
+                    "source_ranges": {"entry_units": [], "dependencies": {"project": [], "external": []}},
+                }
+                target_dependencies = []
+                batch_summary["mode"] = "reuse_previous_repaired"
+            repair_round += 1
+            set_phase(f"测试诊断修正 {repair_round}")
+            translation = translate_repair(
+                batch_input, candidate, test_paths, build_files, batch_logs,
+                published, target_dependencies, diagnostics, repair_round,
+            )
+            batch_summary["repairs"] = batch_summary.get("repairs", 0) + 1
+            batch_summary.update(translation)
 
 
 def run_repository(config: dict) -> dict:
@@ -120,31 +233,16 @@ def run_repository(config: dict) -> dict:
             effective_new_cases = [*pending_cases, *new_cases]
             if pending_cases:
                 batch_summary["remapped_pending_cases"] = len(pending_cases)
-            functions = locator.map_tests(repo_name, {number: effective_new_cases})[number]
-            if functions:
-                ranges = locator.extract_source(repo_name, functions)
-                if not ranges.get("entry_units"):
-                    raise ValueError(f"{repo_name} 第 {number} 批源码获取未返回入口范围")
-                located = {"source_functions": functions, "source_ranges": ranges}
-            else:
-                located = None
-            def _defer(mode: str, extra: dict | None = None) -> None:
-                pending_cases.extend(new_cases)
-                batch_summary.update(mode=mode, mapping="no_confirmed_functions", **(extra or {}))
-                write_summary(batch_logs / "summary.json", {
-                    **batch_summary, "status": "deferred", "stage": phase,
-                })
-                summary["batches"][number] = "deferred"
-                write_summary(logs / "summary.json", summary)
-
-            if located is None:
-                if summary["last_passed_batch"] is None:
-                    if number == last_batch:
-                        raise ValueError(f"{repo_name} 第 {number} 批映射未返回源函数，尚无已通过的译文")
-                    _defer("defer_until_first_mapping")
-                    continue
-                batch_summary.update(mode="reuse_previous", mapping="no_confirmed_functions",
-                                     generated_files=[], implemented=[])
+            located = _locate_batch_work(
+                locator, repo_name, number, effective_new_cases,
+                summary["last_passed_batch"], last_batch, batch_summary,
+            )
+            if located is None and summary["last_passed_batch"] is None:
+                _record_deferred_batch(
+                    new_cases, pending_cases, batch_summary, summary, batch_logs, logs,
+                    number, phase, "defer_until_first_mapping",
+                )
+                continue
 
             phase = "准备候选工程"
             candidate = batch_logs / "target_project"
@@ -189,59 +287,20 @@ def run_repository(config: dict) -> dict:
                 )
                 batch_summary.update(translation)
 
-            repair_round = 0
-            deferred_reuse = None
-            while True:
-                if batch_input is not None:
-                    phase = "编译探测"
-                    diagnostics = probe_compilation(
-                        locator.target, cumulative_cases, candidate, batch_logs,
-                    )
-                    if diagnostics and repair_round < MAX_REPAIR_ROUNDS:
-                        repair_round += 1
-                        phase = f"编译诊断修正 {repair_round}"
-                        translation = translate_repair(
-                            batch_input, candidate, test_paths, build_files, batch_logs,
-                            published, target_dependencies, diagnostics, repair_round,
-                        )
-                        batch_summary["repairs"] = batch_summary.get("repairs", 0) + 1
-                        batch_summary.update(translation)
-                        continue
+            def _set_phase(name: str) -> None:
+                nonlocal phase
+                phase = name
 
-                phase = "累计公测验证"
-                try:
-                    tested = run_target_tests(
-                        locator.target, cumulative_cases, paths.original_tests, candidate,
-                        batch_logs, locator.graph,
-                    )
-                    break
-                except RuntimeError as exc:
-                    if located is None and number < last_batch:
-                        deferred_reuse = str(exc)
-                        break
-                    diagnostics = getattr(exc, "repair_diagnostics", None) or getattr(exc, "contract_diagnostics", None)
-                    if not diagnostics or repair_round >= MAX_REPAIR_ROUNDS:
-                        raise
-                    if batch_input is None:
-                        batch_input = {
-                            "repository": repo_name, "batch": number, "source_root": paths.source,
-                            "source_language": locator.source, "target_language": locator.target,
-                            "new_cases": effective_new_cases,
-                            "source_functions": [],
-                            "source_ranges": {"entry_units": [], "dependencies": {"project": [], "external": []}},
-                        }
-                        target_dependencies = []
-                        batch_summary["mode"] = "reuse_previous_repaired"
-                    repair_round += 1
-                    phase = f"测试诊断修正 {repair_round}"
-                    translation = translate_repair(
-                        batch_input, candidate, test_paths, build_files, batch_logs,
-                        published, target_dependencies, diagnostics, repair_round,
-                    )
-                    batch_summary["repairs"] = batch_summary.get("repairs", 0) + 1
-                    batch_summary.update(translation)
+            tested, deferred_reuse = _verify_and_repair_batch(
+                locator, paths, repo_name, number, last_batch, cumulative_cases, effective_new_cases,
+                candidate, test_paths, build_files, batch_logs, published,
+                batch_input, target_dependencies, batch_summary, _set_phase,
+            )
             if deferred_reuse is not None:
-                _defer("defer_reuse_failure", {"reuse_error": deferred_reuse})
+                _record_deferred_batch(
+                    new_cases, pending_cases, batch_summary, summary, batch_logs, logs,
+                    number, phase, "defer_reuse_failure", {"reuse_error": deferred_reuse},
+                )
                 continue
             batch_summary.update(tested)
 

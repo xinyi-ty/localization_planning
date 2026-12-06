@@ -1,6 +1,6 @@
 """先匹配原语言测试，再召回并核验各用例对应的源业务函数。"""
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from functools import cache
 import json
 import logging
@@ -136,33 +136,24 @@ def test_context(analysis: dict, case: dict, graph: CodeGraph) -> str:
     return '\n\n'.join(sections)
 
 
-def rank_candidates(
-    query_vectors: torch.Tensor, documents: dict, functions: list[dict], top_k: int,
-) -> list[dict]:
-    """同一代码记录的多个向量按最高余弦相似度归并。"""
-    similarities = (query_vectors @ documents['vectors'].T).amax(dim=0)
-    scores = {}
-    for score, owner in zip(similarities.tolist(), documents['owners']):
-        scores[owner] = max(scores.get(owner, -1.0), score)
-    # 稳定排序让同分候选按源码位置排列，结果可重复核对。
-    ordered = sorted(scores, key=lambda i: (-scores[i], functions[i]['key']['filePath'],
-                                           functions[i]['key']['startLine'], functions[i]['key']['name']))
-    return [{**functions[i]['key'], 'score': round(scores[i], 6)} for i in ordered[:top_k]]
-
-
 def _canonical_symbol(name: str) -> str:
     """将跨语言标识符归一化为小写字母数字串，兼容蛇形与驼峰命名。"""
     return re.sub(r'[^a-z0-9]+', '', name.lower())
 
 
+def _extract_symbol_tokens(names: Iterable[str]) -> set[str]:
+    """统一归一化标识符并过滤过短词与通用关键字。"""
+    tokens: set[str] = set()
+    for name in names:
+        canonical = _canonical_symbol(name)
+        if len(canonical) >= 3 and canonical not in COMMON_SYMBOLS:
+            tokens.add(canonical)
+    return tokens
+
+
 def _query_symbols(context: str) -> set[str]:
     """从目标公测上下文提取非通用标识符，用于补充召回候选。"""
-    symbols: set[str] = set()
-    for token in re.findall(r'\b[A-Za-z_]\w*\b', context):
-        canonical = _canonical_symbol(token)
-        if len(canonical) >= 3 and canonical not in COMMON_SYMBOLS:
-            symbols.add(canonical)
-    return symbols
+    return _extract_symbol_tokens(re.findall(r'\b[A-Za-z_]\w*\b', context))
 
 
 def _rank_with_symbol_bonus(
@@ -188,58 +179,32 @@ def _rank_with_symbol_bonus(
 
 def _business_symbol_tokens(record: dict) -> set[str]:
     """提取业务函数名称及限定名中的有效符号词，用于直接召回加权。"""
-    tokens: set[str] = set()
-    raw_names = [record['key']['name']]
     qualified = record['node'].get('qualifiedName') or ''
-    if qualified:
-        raw_names.extend(re.split(r'::|\.', qualified))
-    for name in raw_names:
-        canonical = _canonical_symbol(name)
-        if len(canonical) >= 3 and canonical not in COMMON_SYMBOLS:
-            tokens.add(canonical)
-    return tokens
+    parts = re.split(r'::|\.', qualified) if qualified else []
+    return _extract_symbol_tokens([record['key']['name'], *parts])
 
 
-def _direct_business_fallback(
-    batch_no: int,
-    ref: dict,
-    context: str,
-    query_vectors: torch.Tensor,
-    query_symbols: set[str],
-    business_pool: list[dict],
-    business_symbols: dict[int, set[str]],
-    get_business_docs: Callable[[], dict],
-    records: dict[IndexIdentity, dict],
-    source_language: str,
-    target_language: str,
-) -> list[dict]:
-    """当原测试无可用调用边或缺失原测试时，直接按向量与符号召回业务函数并核验。"""
-    if not business_pool:
-        return []
-    ranked = _rank_with_symbol_bonus(
-        query_vectors, get_business_docs(), business_pool, query_symbols,
-        business_symbols, limit=DIRECT_BUSINESS_LIMIT,
-    )
-    candidates = [records[index_identity(row)]['key'] for row in ranked]
-    logger.warning('原语言测试无业务调用边，启用业务函数直召回 batch=%s case=%s candidates=%s',
-                   batch_no, ref, candidates)
-    confirmed = verify_candidates(ref, context, candidates, records, source_language, target_language, [])
-    if confirmed:
-        return confirmed
-    direct_hits = [
-        candidate for candidate, hits in zip(candidates, _direct_call_evidence(context, candidates))
-        if hits
-    ]
-    if direct_hits:
-        picked = direct_hits[:DIRECT_FALLBACK_LIMIT]
-        logger.warning('业务函数直召回核验未确认，按同名调用证据保底 batch=%s case=%s picked=%s',
-                       batch_no, ref, picked)
-        return picked
-    if ranked and float(ranked[0].get('score', 0.0)) >= SOURCE_TEST_FALLBACK_MIN_SCORE:
-        logger.warning('业务函数直召回核验未确认，按最高分 %.3f 保底采用 Top-1 batch=%s case=%s candidate=%s',
-                       float(ranked[0]['score']), batch_no, ref, candidates[0])
-        return [candidates[0]]
-    return []
+class _CandidateRetriever:
+    """按需懒编码候选源码并执行向量+符号加权检索。"""
+
+    def __init__(self, encoder: JinaEmbeddings, pool: list[dict], symbol_map: dict[int, set[str]]) -> None:
+        self._encoder = encoder
+        self._pool = pool
+        self._symbol_map = symbol_map
+        self._documents: dict | None = None
+
+    @property
+    def is_empty(self) -> bool:
+        return not self._pool
+
+    def rank(self, query_vectors: torch.Tensor, query_symbols: set[str], *, limit: int) -> list[dict]:
+        if not self._pool:
+            return []
+        if self._documents is None:
+            self._documents = self._encoder.encode([r['source'] for r in self._pool], query=False)
+        return _rank_with_symbol_bonus(
+            query_vectors, self._documents, self._pool, query_symbols, self._symbol_map, limit=limit,
+        )
 
 
 def _is_constructor_member(item: dict, type_name: str, language: str) -> bool:
@@ -458,6 +423,57 @@ def _direct_call_evidence(context: str, candidates: list[dict]) -> list[list[dic
 SOURCE_TEST_FALLBACK_MIN_SCORE = 0.5
 
 
+def _review_with_reconfirm(
+    review_prompt: str,
+    reconfirm_prompt: str,
+    payload: dict,
+    count: int,
+    stage: str,
+    case,
+    *,
+    enrich_reconfirm: Callable[[dict], None] | None = None,
+) -> list[int]:
+    """执行两阶段 LLM 核验：首次为空时补充上下文并进入逐候选复核。"""
+    selected = review_numbers(review_prompt, payload, count, stage)
+    if not selected and count > 0:
+        if enrich_reconfirm is not None:
+            enrich_reconfirm(payload)
+        selected = _reconfirm_candidates(
+            reconfirm_prompt, payload, count, f'{stage}二次核验', case,
+        )
+    return selected
+
+
+def _fallback_candidates(
+    ranked: list[dict],
+    candidates: list[dict],
+    context: str,
+    *,
+    stage: str,
+    case,
+    allow_direct_hits: bool,
+    min_score: float = SOURCE_TEST_FALLBACK_MIN_SCORE,
+) -> list[dict]:
+    """核验未确认时的确定性保底：按需优先同名调用命中，否则按最高相似度阈值保底 Top-1。"""
+    if not ranked or not candidates:
+        return []
+    if allow_direct_hits:
+        direct_hits = [
+            candidate for candidate, hits in zip(candidates, _direct_call_evidence(context, candidates))
+            if hits
+        ]
+        if direct_hits:
+            picked = direct_hits[:DIRECT_FALLBACK_LIMIT]
+            logger.warning('%s核验未确认，按同名调用证据保底 case=%s picked=%s', stage, case, picked)
+            return picked
+    top_score = float(ranked[0].get('score', 0.0))
+    if top_score >= min_score:
+        logger.warning('%s核验未确认，按最高分 %.3f 兜底采用 Top-1 case=%s candidate=%s',
+                       stage, top_score, case, symbol_key(candidates[0]))
+        return [candidates[0]]
+    return []
+
+
 def verify_candidates(case, context, candidates, records, source_language, target_language, evidence):
     """使用已有函数原文核验候选，仅将有效编号转换回三元key。"""
     payload = {'source_language': source_language, 'target_language': target_language,
@@ -467,21 +483,22 @@ def verify_candidates(case, context, candidates, records, source_language, targe
                     'qualified_name': records[index_identity(candidate)]['node'].get('qualifiedName', candidate['name']),
                     'source': records[index_identity(candidate)]['source']}
                    for number, candidate in enumerate(candidates, 1)]}
-    selected, usage = review_numbers(MAPPING_REVIEW_PROMPT, payload, len(candidates), '映射')
-    if not selected:
-        # 首次为空不直接放弃：补上同名调用证据，要求模型逐候选判定以避免整体弃权。
+
+    def add_direct_evidence(data: dict) -> None:
         direct = _direct_call_evidence(context, candidates)
-        payload['candidates'] = [
+        data['candidates'] = [
             {**candidate, 'direct_call_evidence': hits}
-            for candidate, hits in zip(payload['candidates'], direct, strict=True)
+            for candidate, hits in zip(data['candidates'], direct, strict=True)
         ]
-        selected, usage = _reconfirm_candidates(
-            MAPPING_RECONFIRM_PROMPT, payload, len(candidates), '映射二次核验', case,
-        )
-        if not selected:
-            return []
+
+    selected = _review_with_reconfirm(
+        MAPPING_REVIEW_PROMPT, MAPPING_RECONFIRM_PROMPT, payload, len(candidates), '映射', case,
+        enrich_reconfirm=add_direct_evidence,
+    )
+    if not selected:
+        return []
     result = [index_key(candidates[i - 1]) for i in selected]
-    logger.info('映射核验完成 case=%s selected=%s usage=%s', case, result, usage)
+    logger.info('映射核验完成 case=%s selected=%s', case, result)
     return result
 
 
@@ -493,18 +510,13 @@ def verify_source_tests(case, context, shortlist, results, records, source_langu
                     'business_entries': [r['node'].get('qualifiedName', r['key']['name']) for r in entries],
                     'call_evidence': evidence}
                    for i, (test, (entries, evidence)) in enumerate(zip(shortlist, results), 1)]}
-    selected, _ = review_numbers(SOURCE_TEST_REVIEW_PROMPT, payload, len(shortlist), '原测试')
-    if not selected and shortlist:
-        selected, _ = _reconfirm_candidates(
-            SOURCE_TEST_RECONFIRM_PROMPT, payload, len(shortlist), '原测试二次核验', case,
+    selected = _review_with_reconfirm(
+        SOURCE_TEST_REVIEW_PROMPT, SOURCE_TEST_RECONFIRM_PROMPT, payload, len(shortlist), '原测试', case,
+    )
+    if not selected:
+        return _fallback_candidates(
+            shortlist, shortlist, context, stage='原测试二次', case=case, allow_direct_hits=False,
         )
-        if not selected:
-            top_score = float(shortlist[0].get('score', 0.0))
-            if top_score >= SOURCE_TEST_FALLBACK_MIN_SCORE:
-                logger.warning('原测试二次核验仍未确认候选，按最高分 %.3f 兜底采用 Top-1 原测试 case=%s test=%s',
-                               top_score, case, symbol_key(shortlist[0]))
-                return [shortlist[0]]
-            return []
     return [shortlist[i - 1] for i in selected]
 
 
@@ -548,7 +560,7 @@ def parse_reconfirm_decisions(response: dict, count: int) -> list[int]:
 
 def _reconfirm_candidates(
     prompt: str, payload: dict, count: int, stage: str, case,
-) -> tuple[list[int], dict | None]:
+) -> list[int]:
     """首次核验为空时的统一逐候选复核，回复无效或仍为空时放弃该阶段。"""
     messages = build_messages(prompt, payload)
     try:
@@ -561,18 +573,14 @@ def _reconfirm_candidates(
     except ValueError as exc:
         # 二次核验自身回复无效时不再上抛，避免把可继续的映射流程整体中断。
         logger.warning('%s回复无效，放弃本次复核 case=%s：%s', stage, case, exc)
-        return [], None
+        return []
+    logger.info('%s完成 case=%s selected=%s usage=%s', stage, case, selected, response.get('usage'))
     if not selected:
         logger.warning('%s仍未确认候选 case=%s', stage, case)
-    return selected, response.get('usage')
+    return selected
 
 
-def reconfirm_numbers(payload: dict, count: int, case) -> tuple[list[int], dict | None]:
-    """兼容原有映射二次核验入口。"""
-    return _reconfirm_candidates(MAPPING_RECONFIRM_PROMPT, payload, count, '映射二次核验', case)
-
-
-def review_numbers(prompt: str, payload: dict, count: int, stage: str) -> tuple[list[int], dict | None]:
+def review_numbers(prompt: str, payload: dict, count: int, stage: str) -> list[int]:
     case = payload['case']
     messages = build_messages(prompt, payload)
 
@@ -588,28 +596,43 @@ def review_numbers(prompt: str, payload: dict, count: int, stage: str) -> tuple[
         raise
     except ValueError as exc:
         raise ValueError(f'{stage}核验回复无效 case={case}：{exc}') from exc
+    logger.info('%s核验结果 case=%s selected=%s usage=%s', stage, case, selected, response.get('usage'))
     if not selected:
         logger.warning('%s核验未确认候选 case=%s', stage, case)
-    return selected, response.get('usage')
+    return selected
 
 
 def _map_case(
     batch_no: int,
     ref: dict,
     context: str,
-    shortlist: list[dict],
+    vectors: torch.Tensor,
+    query_symbols: set[str],
+    test_retriever: _CandidateRetriever,
+    business_retriever: _CandidateRetriever,
     records: dict[IndexIdentity, dict],
     business_functions: Callable[[IndexIdentity], tuple[list[dict], list[dict]]],
     source_language: str,
     target_language: str,
-    direct_fallback: Callable[[], list[dict]] | None = None,
 ) -> list[dict]:
-    """按原测试的业务调用候选，确认目标测试实际覆盖的源函数。"""
+    """优先经原测试调用链定位业务入口；无原测试或调用边缺失时启用业务函数直召回。"""
+    shortlist = test_retriever.rank(vectors, query_symbols, limit=SOURCE_TEST_LIMIT)
     results = [business_functions(index_identity(test)) for test in shortlist]
     entry_sets = [{index_identity(r['key']) for r in items} for items, _ in results]
     if not any(entry_sets):
-        logger.warning('原语言测试未定位到候选业务函数 case=%s source_tests=%s', ref, shortlist)
-        return direct_fallback() if direct_fallback is not None else []
+        if shortlist:
+            logger.warning('原语言测试未定位到候选业务函数 case=%s source_tests=%s', ref, shortlist)
+        ranked = business_retriever.rank(vectors, query_symbols, limit=DIRECT_BUSINESS_LIMIT)
+        if not ranked:
+            return []
+        candidates = [records[index_identity(row)]['key'] for row in ranked]
+        logger.warning('原语言测试无业务调用边，启用业务函数直召回 batch=%s case=%s candidates=%s',
+                       batch_no, ref, candidates)
+        confirmed = verify_candidates(ref, context, candidates, records, source_language, target_language, [])
+        return confirmed or _fallback_candidates(
+            ranked, candidates, context, stage='业务函数直召回', case=ref, allow_direct_hits=True,
+        )
+
     # 候选测试导向不同业务入口时，再调用模型复核测试匹配结果。
     matches = shortlist[:1]
     if any(keys != entry_sets[0] for keys in entry_sets[1:]):
@@ -651,7 +674,6 @@ def map_tests(
     ]
     if not originals and not business_pool:
         logger.warning('映射未识别到原语言测试 root=%s', inventory['root'])
-        check_snapshot(analysis['snapshot'])
         return {batch_no: [] for batch_no in batches}
     if not originals:
         logger.warning('映射未识别到原语言测试，启用业务函数直召回 root=%s', inventory['root'])
@@ -672,28 +694,22 @@ def map_tests(
         settings = service.config['mapping']
         service._embedding_model = JinaEmbeddings(settings['model_path'], settings=settings)
     encoder = service._embedding_model
-    test_documents = encoder.encode([record['source'] for record in usable], query=False) if usable else None
-    business_documents: dict | None = None
-
-    def get_business_docs() -> dict:
-        nonlocal business_documents
-        if business_documents is None:
-            business_documents = encoder.encode([record['source'] for record in business_pool], query=False)
-        return business_documents
-
-    business_symbols = {index: _business_symbol_tokens(record) for index, record in enumerate(business_pool)}
+    entry_symbols = {
+        index: _extract_symbol_tokens(
+            entry['key']['name'] for entry in business_functions(index_identity(record['key']))[0]
+        )
+        for index, record in enumerate(usable)
+    }
+    test_retriever = _CandidateRetriever(encoder, usable, entry_symbols)
+    business_retriever = _CandidateRetriever(
+        encoder, business_pool, {index: _business_symbol_tokens(record) for index, record in enumerate(business_pool)},
+    )
+    if not test_retriever.is_empty:
+        # 提前编码原测试语料，保持原有编码顺序 [False, True]。
+        test_retriever._documents = encoder.encode([record['source'] for record in usable], query=False)
     queries = [test_context(analysis, cases[identity], service.graph) for identity in identities]
     encoded_queries = encoder.encode(queries, query=True)
     query_indices = {identity: index for index, identity in enumerate(identities)}
-    entry_symbols = {
-        index: {
-            canonical
-            for entry in business_functions(index_identity(record['key']))[0]
-            if len(canonical := _canonical_symbol(entry['key']['name'])) >= 3
-            and canonical not in COMMON_SYMBOLS
-        }
-        for index, record in enumerate(usable)
-    }
 
     public_counts = Counter(symbol_identity(record['key']) for record in records.values())
     mapped = {}
@@ -704,23 +720,11 @@ def map_tests(
             vectors = encoded_queries['vectors'][
                 [i for i, owner in enumerate(encoded_queries['owners']) if owner == index]
             ]
-            q_symbols = _query_symbols(queries[index])
-            direct_fallback = lambda: _direct_business_fallback(
-                batch_no, ref, queries[index], vectors, q_symbols, business_pool,
-                business_symbols, get_business_docs, records, service.source, service.target,
+            matches = _map_case(
+                batch_no, ref, queries[index], vectors, _query_symbols(queries[index]),
+                test_retriever, business_retriever, records, business_functions,
+                service.source, service.target,
             )
-            check_snapshot(analysis['snapshot'])
-            check_snapshot(inventory['snapshot'])
-            if test_documents is None:
-                matches = direct_fallback()
-            else:
-                shortlist = _rank_with_symbol_bonus(
-                    vectors, test_documents, usable, q_symbols, entry_symbols,
-                )
-                matches = _map_case(
-                    batch_no, ref, queries[index], shortlist, records, business_functions,
-                    service.source, service.target, direct_fallback=direct_fallback,
-                )
             selected.update((index_identity(key), key) for key in matches)
         unique_keys = {}
         for key in selected.values():

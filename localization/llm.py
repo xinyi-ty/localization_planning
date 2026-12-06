@@ -174,7 +174,8 @@ def request_with_feedback(
     send = send or _call_model
     make_feedback = build_feedback or _default_feedback_messages
     current_messages = messages
-    for attempt in range(max_retries + 1):
+    attempt = 0
+    while True:
         response = send(current_messages)
         try:
             result = validate(response)
@@ -189,15 +190,7 @@ def request_with_feedback(
             logger.warning('%s未通过校验，发起第 %d 次反馈修正：%s。原回复：%r',
                            stage, attempt + 1, exc, response)
             current_messages = make_feedback(messages, response, exc, attempt)
+            attempt += 1
         except ValueError as exc:
             logger.error('%s校验异常中止：%s。回复：%r', stage, exc, response)
             raise
-    raise AssertionError('不可达分支')
-
-
-def request_with_format_repair(
-    messages: list[dict[str, str]], validate: Callable[[dict], T], stage: str,
-    *, send: Callable[[list[dict[str, str]]], dict] | None = None,
-) -> tuple[T, dict]:
-    """兼容旧调用入口：委托给统一反馈执行器（最多 1 次重试）。"""
-    return request_with_feedback(messages, validate, stage, max_retries=1, send=send)

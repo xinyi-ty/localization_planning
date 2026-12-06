@@ -214,7 +214,6 @@ def run_target_tests(
             failure = RuntimeError(f"容器公测命令失败，退出码 {exc.returncode}，详见 {log}")
             diagnostics = test_failure_diagnostics(language, log)
             failure.repair_diagnostics = diagnostics
-            failure.contract_diagnostics = diagnostics
             raise failure from exc
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise RuntimeError(f"容器公测未完成，详见 {log}") from exc
@@ -249,6 +248,5 @@ def run_target_tests(
         )
         diagnostics = test_failure_diagnostics(language, log)
         failure.repair_diagnostics = diagnostics
-        failure.contract_diagnostics = diagnostics
         raise failure
     return {"passed_cases": sorted(observed), "passed_instances": len(results)}

@@ -26,21 +26,18 @@ DIAGNOSTIC_PATTERNS = {
     ),
 }
 
-# 运行期测试失败摘要模式，覆盖五种目标语言的异常与断言差异。
+# 运行期测试失败额外摘要模式（在 DIAGNOSTIC_PATTERNS 基础上按需叠加）。
 TEST_FAILURE_PATTERNS = {
     "Python": (
         re.compile(r"^FAILED\s+.*$"),
-        re.compile(r"^E\s+\S.*$"),
-        re.compile(r"^\s*File \"[^\"]+\", line \d+.*$"),
     ),
     "Java": (
-        re.compile(r"^\[ERROR\].*$"),
         re.compile(r"<<<\s*(?:FAILURE|ERROR)!"),
         re.compile(r"(?:AssertionFailedError|AssertionError|expected:|but was:|Exception:)"),
     ),
     "C#": (
         re.compile(r"^\s*Failed\s+.*$"),
-        re.compile(r"(?:Assert\.|Expected:|Actual:|Exception:|error CS\d+:)"),
+        re.compile(r"(?:Assert\.|Expected:|Actual:|Exception:)"),
     ),
     "C++": (
         re.compile(r"\[\s*FAILED\s*\]"),
@@ -77,9 +74,14 @@ def _normalize(line: str) -> str:
 
 
 def _collect_matching_lines(
-    language: str, text: str, patterns: tuple[re.Pattern[str], ...], *, rust_blocks: bool,
+    language: str,
+    text: str,
+    patterns: tuple[re.Pattern[str], ...],
+    *,
+    rust_blocks: bool,
+    extra_patterns: tuple[re.Pattern[str], ...] = (),
 ) -> list[str]:
-    """按给定正则抽取去重诊断行。"""
+    """按给定正则单次扫描并抽取去重诊断行。"""
     collected: list[str] = []
     seen: set[str] = set()
     in_rust_error = False
@@ -92,9 +94,11 @@ def _collect_matching_lines(
                 in_rust_error = stripped.startswith("error")
                 if not in_rust_error:
                     continue
-            elif not in_rust_error or not RUST_CONTEXT.search(stripped):
+            elif not (in_rust_error and RUST_CONTEXT.search(stripped)) and not any(
+                pattern.search(stripped) for pattern in extra_patterns
+            ):
                 continue
-        elif not any(pattern.search(stripped) for pattern in patterns):
+        elif not any(pattern.search(stripped) for pattern in (*patterns, *extra_patterns)):
             continue
         entry = stripped[:MAX_DIAGNOSTIC_CHARS]
         key = _normalize(entry)
@@ -120,21 +124,14 @@ def extract_diagnostics(language: str, log: Path) -> list[str]:
 
 
 def test_failure_diagnostics(language: str, log: Path) -> list[str]:
-    """从五种语言的累计公测失败日志中抽取编译、运行期异常及断言失败诊断。"""
-    if language not in DIAGNOSTIC_PATTERNS or not log.is_file():
+    """从五种语言的累计公测失败日志中单次抽取编译、运行期异常及断言失败诊断。"""
+    patterns = DIAGNOSTIC_PATTERNS.get(language)
+    if not patterns or not log.is_file():
         return []
     text = log.read_text(encoding="utf-8", errors="replace")
-    collected = extract_diagnostics(language, log)
-    seen = {_normalize(entry) for entry in collected}
-    extra_patterns = TEST_FAILURE_PATTERNS.get(language, ())
-    for entry in _collect_matching_lines(language, text, extra_patterns, rust_blocks=False):
-        key = _normalize(entry)
-        if key in seen:
-            continue
-        seen.add(key)
-        collected.append(entry)
-        if len(collected) >= MAX_DIAGNOSTICS:
-            break
+    collected = _collect_matching_lines(
+        language, text, patterns, rust_blocks=True, extra_patterns=TEST_FAILURE_PATTERNS.get(language, ()),
+    )
     if collected:
         return collected
     tail = [
@@ -144,7 +141,3 @@ def test_failure_diagnostics(language: str, log: Path) -> list[str]:
     ]
     return tail[-TAIL_FALLBACK_LINES:]
 
-
-def contract_failure(language: str, log: Path) -> list[str]:
-    """兼容旧入口：从失败公测日志抽取可供修正的运行期诊断。"""
-    return test_failure_diagnostics(language, log)

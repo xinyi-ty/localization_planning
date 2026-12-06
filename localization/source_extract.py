@@ -137,7 +137,6 @@ def extract_source(service: "Localization", project: dict, functions: list[dict]
             and span['endLine'] <= entry['endLine'] for entry in entry_ranges.values())],
         key=lambda r: (r['filePath'], r['startLine']))
     result['dependencies']['external'] = list({tuple(row.items()): row for row in result['dependencies']['external']}.values())
-    check_snapshot(inventory['snapshot'])
     return result
 
 
