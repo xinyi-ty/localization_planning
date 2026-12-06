@@ -1,4 +1,4 @@
-"""从编译或收集日志中抽取可供模型修正的诊断。"""
+"""从编译、收集或运行期测试日志中抽取可供模型修正的诊断。"""
 
 from pathlib import Path
 import re
@@ -26,6 +26,32 @@ DIAGNOSTIC_PATTERNS = {
     ),
 }
 
+# 运行期测试失败摘要模式，覆盖五种目标语言的异常与断言差异。
+TEST_FAILURE_PATTERNS = {
+    "Python": (
+        re.compile(r"^FAILED\s+.*$"),
+        re.compile(r"^E\s+\S.*$"),
+        re.compile(r"^\s*File \"[^\"]+\", line \d+.*$"),
+    ),
+    "Java": (
+        re.compile(r"^\[ERROR\].*$"),
+        re.compile(r"<<<\s*(?:FAILURE|ERROR)!"),
+        re.compile(r"(?:AssertionFailedError|AssertionError|expected:|but was:|Exception:)"),
+    ),
+    "C#": (
+        re.compile(r"^\s*Failed\s+.*$"),
+        re.compile(r"(?:Assert\.|Expected:|Actual:|Exception:|error CS\d+:)"),
+    ),
+    "C++": (
+        re.compile(r"\[\s*FAILED\s*\]"),
+        re.compile(r"(?:Expected equality|Expected:|Actual:|SEGFAULT|Segmentation fault|unknown file:\s*Failure)"),
+    ),
+    "Rust": (
+        re.compile(r"^test\s+\S+.*\.\.\.\s+FAILED\s*$"),
+        re.compile(r"(?:panicked at|assertion|^\s*(?:left|right):)"),
+    ),
+}
+
 # 构建工具自身的失败汇总行不含契约信息，抽取时丢弃。
 NOISE = re.compile(
     r"命令失败|退出码|BUILD FAILURE|ERROR\] Failed to execute goal|"
@@ -39,6 +65,7 @@ NOISE = re.compile(
 # 诊断需要保留上下文行（Rust 的 --> 与 | 行），但不重复同一位置。
 MAX_DIAGNOSTICS = 40
 MAX_DIAGNOSTIC_CHARS = 400
+TAIL_FALLBACK_LINES = 20
 
 # Rust 错误段内的位置行与源码行，跟着所属 error 一起保留。
 RUST_CONTEXT = re.compile(r"^\s*(?:-->|\||=|\d+\s*\|)")
@@ -49,29 +76,23 @@ def _normalize(line: str) -> str:
     return re.sub(r"\d+", "N", line.strip())
 
 
-def extract_diagnostics(language: str, log: Path) -> list[str]:
-    """抽取去重后的诊断行，供修正请求使用；无诊断时返回空列表。"""
-    patterns = DIAGNOSTIC_PATTERNS.get(language)
-    if not patterns:
-        raise ValueError(f"不支持的诊断语言：{language}")
-    if not log.is_file():
-        raise ValueError(f"编译日志缺失：{log}")
-
-    text = log.read_text(encoding="utf-8", errors="replace")
+def _collect_matching_lines(
+    language: str, text: str, patterns: tuple[re.Pattern[str], ...], *, rust_blocks: bool,
+) -> list[str]:
+    """按给定正则抽取去重诊断行。"""
     collected: list[str] = []
     seen: set[str] = set()
-    # Rust 的位置行与源码行只在 error 段内有意义，warning 段的同类行是噪声。
     in_rust_error = False
     for line in text.splitlines():
         stripped = line.rstrip()
         if not stripped.strip() or NOISE.search(stripped):
             continue
-        if language == "Rust":
+        if rust_blocks and language == "Rust":
             if re.match(r"^(?:error|warning)(?:\[E\d+\])?:", stripped):
                 in_rust_error = stripped.startswith("error")
+                if not in_rust_error:
+                    continue
             elif not in_rust_error or not RUST_CONTEXT.search(stripped):
-                continue
-            if not in_rust_error and not any(p.search(stripped) for p in patterns):
                 continue
         elif not any(pattern.search(stripped) for pattern in patterns):
             continue
@@ -86,22 +107,44 @@ def extract_diagnostics(language: str, log: Path) -> list[str]:
     return collected
 
 
-# 运行期契约错误：编译期查不出，但异常类型足以说明产物与公测约定不一致。
-CONTRACT_ERRORS = (
-    "AttributeError", "TypeError", "ImportError", "ModuleNotFoundError", "NameError",
-)
+def extract_diagnostics(language: str, log: Path) -> list[str]:
+    """抽取去重后的诊断行，供修正请求使用；无诊断时返回空列表。"""
+    patterns = DIAGNOSTIC_PATTERNS.get(language)
+    if not patterns:
+        raise ValueError(f"不支持的诊断语言：{language}")
+    if not log.is_file():
+        raise ValueError(f"编译日志缺失：{log}")
 
-# 断言失败属于实现语义问题，回喂容易诱导模型硬编码期望值，不走修正回路。
-SEMANTIC_ERRORS = ("AssertionError",)
+    text = log.read_text(encoding="utf-8", errors="replace")
+    return _collect_matching_lines(language, text, patterns, rust_blocks=True)
+
+
+def test_failure_diagnostics(language: str, log: Path) -> list[str]:
+    """从五种语言的累计公测失败日志中抽取编译、运行期异常及断言失败诊断。"""
+    if language not in DIAGNOSTIC_PATTERNS or not log.is_file():
+        return []
+    text = log.read_text(encoding="utf-8", errors="replace")
+    collected = extract_diagnostics(language, log)
+    seen = {_normalize(entry) for entry in collected}
+    extra_patterns = TEST_FAILURE_PATTERNS.get(language, ())
+    for entry in _collect_matching_lines(language, text, extra_patterns, rust_blocks=False):
+        key = _normalize(entry)
+        if key in seen:
+            continue
+        seen.add(key)
+        collected.append(entry)
+        if len(collected) >= MAX_DIAGNOSTICS:
+            break
+    if collected:
+        return collected
+    tail = [
+        line.rstrip()[:MAX_DIAGNOSTIC_CHARS]
+        for line in text.splitlines()
+        if line.strip() and not line.lstrip().startswith("$ ") and not NOISE.search(line)
+    ]
+    return tail[-TAIL_FALLBACK_LINES:]
 
 
 def contract_failure(language: str, log: Path) -> list[str]:
-    """判断测试执行失败是否属于契约错误，是则返回诊断行。"""
-    if language != "Python" or not log.is_file():
-        return []
-    text = log.read_text(encoding="utf-8", errors="replace")
-    if not any(name in text for name in CONTRACT_ERRORS):
-        return []
-    if any(re.search(rf"^E\s+{name}:", text, re.M) for name in SEMANTIC_ERRORS):
-        return []
-    return extract_diagnostics(language, log)
+    """兼容旧入口：从失败公测日志抽取可供修正的运行期诊断。"""
+    return test_failure_diagnostics(language, log)

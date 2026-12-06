@@ -468,28 +468,40 @@ def _validate_files(
 
 
 def _assemble_round(stage: dict, analysis: dict, graph: CodeGraph, number: int) -> dict[str, str]:
-    """向模型请求源码范围，仅对候选校验失败发起一次修正。"""
+    """向模型请求源码范围，校验未通过时按统一反馈机制重试。"""
     constraints = stage['constraints']
     payload = {**stage['context'], 'constraints': constraints}
-    for attempt in (1, 2):
-        response = llm._call_model(build_messages(RANGE_ASSEMBLY_PROMPT, payload))
-        if attempt == 2:
-            logger.info('第%s轮组装修正回复：%r', number, response)
+
+    def validate_round(response: dict) -> dict[str, str]:
+        selection = llm.json_response(response)
         try:
-            selection = llm.json_response(response)
             files = render_ranges(selection, analysis, constraints['fixed_lines'],
                                   declarations=stage.get('file_declarations'),
                                   blocked_lines=stage.get('blocked_lines'))
             logger.info('LLM组装完成，用量：%s', response.get('usage'))
             _validate_files(files, constraints, analysis, graph)
         except (ValueError, SyntaxError) as exc:
-            if attempt == 2 or response.get('finish_reason') not in (None, 'stop'):
-                logger.error('第%s轮原文范围组装未通过：%s。模型回复：%r', number, exc, response)
+            if isinstance(exc, llm.FeedbackError) or str(exc).startswith('SOURCE_CHANGED'):
                 raise
-            logger.warning('第%s轮原文范围组装未通过校验，交给模型修正一次：%s。原回复：%r', number, exc, response)
-            payload['validation_error'] = '\n'.join([str(exc), *getattr(exc, '__notes__', ())])
-        else:
-            break
+            feedback = llm.FeedbackError(str(exc))
+            for note in getattr(exc, '__notes__', ()):
+                feedback.add_note(note)
+            raise feedback from exc
+        return files
+
+    def rebuild_with_error(
+        _messages: list[dict[str, str]], _response: dict, exc: llm.FeedbackError, _attempt: int,
+    ) -> list[dict[str, str]]:
+        updated = {**payload, 'validation_error': '\n'.join([str(exc), *getattr(exc, '__notes__', ())])}
+        return build_messages(RANGE_ASSEMBLY_PROMPT, updated)
+
+    files, _ = llm.request_with_feedback(
+        build_messages(RANGE_ASSEMBLY_PROMPT, payload),
+        validate_round,
+        f'第{number}轮原文范围组装',
+        max_retries=2,
+        build_feedback=rebuild_with_error,
+    )
     return files
 
 

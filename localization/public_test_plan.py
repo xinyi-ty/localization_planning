@@ -14,16 +14,16 @@ logger = logging.getLogger(__name__)
 def ordered_batches(batches, *, require_contiguous):
     """统一批次键，完整计划要求编号从 1 连续递增。"""
     if not isinstance(batches, dict) or not batches:
-        raise ValueError('批次计划须为非空字典')
+        raise llm.FeedbackError('批次计划须为非空字典')
     result = {}
     for index, refs in batches.items():
         if isinstance(index, str) and index.isascii() and index.isdigit() and str(int(index)) == index:
             index = int(index)
         if type(index) is not int or index < 1 or index in result or not isinstance(refs, list) or not refs:
-            raise ValueError('批次编号须为不重复正整数，每批须有用例')
+            raise llm.FeedbackError('批次编号须为不重复正整数，每批须有用例')
         result[index] = refs
     if require_contiguous and sorted(result) != list(range(1, len(result) + 1)):
-        raise ValueError('批次编号须从1连续递增')
+        raise llm.FeedbackError('批次编号须从1连续递增')
     return dict(sorted(result.items()))
 
 
@@ -32,9 +32,9 @@ def _validate_batches(batches, cases, *, require_all):
     known = {reference_identity(case) for case in cases}
     selected = [reference_identity(ref) for refs in batches.values() for ref in refs]
     if len(selected) != len(set(selected)) or not set(selected) <= known:
-        raise ValueError('批次用例重复或无法在当前公测中定位')
+        raise llm.FeedbackError('批次用例重复或无法在当前公测中定位')
     if require_all and set(selected) != known:
-        raise ValueError('批次遗漏公测用例')
+        raise llm.FeedbackError('批次遗漏公测用例')
     return batches
 
 
@@ -67,8 +67,10 @@ def validate_plan(batches: dict, cases: list[dict], dependencies: list[dict]) ->
         case = reference_identity(edge['case'])
         required = reference_identity(edge['requires'])
         if owners[required] > owners[case]:
-            raise ValueError(f"分批违反公测调用约束：第 {owners[case]} 批 {edge['case']} "
-                             f"依赖第 {owners[required]} 批 {edge['requires']}")
+            raise llm.FeedbackError(
+                f"分批违反公测调用约束：第 {owners[case]} 批 {edge['case']} "
+                f"依赖第 {owners[required]} 批 {edge['requires']}"
+            )
     return result
 
 
@@ -96,15 +98,18 @@ def plan_tests(analysis: dict, graph: CodeGraph) -> dict[int, list[dict]]:
     payload = {'language': analysis['language'], 'cases': numbered_cases, 'files': prompt_files(analysis, files),
                'public_test_dependencies': dependencies}
     messages = build_messages(PURE_PLAN_PROMPT, payload)
-    try:
-        selected, response = llm.request_with_format_repair(messages, parse_plan_reply, '分批')
+    linked_cases = [{'case': cases[edge['case']], 'requires': cases[edge['requires']]} for edge in dependencies]
+
+    def validate_reply(response: dict) -> dict[int, list[dict]]:
+        selected = parse_plan_reply(response)
         try:
             batches = {batch: [cases[number] for number in numbers] for batch, numbers in selected.items()}
         except KeyError as exc:
-            raise ValueError(f'分批回复包含清单外用例编号：{exc.args[0]}') from exc
+            raise llm.FeedbackError(f'分批回复包含清单外用例编号：{exc.args[0]}') from exc
+        return validate_plan(batches, list(cases.values()), linked_cases)
 
-        linked_cases = [{'case': cases[edge['case']], 'requires': cases[edge['requires']]} for edge in dependencies]
-        result = validate_plan(batches, list(cases.values()), linked_cases)
+    try:
+        result, response = llm.request_with_feedback(messages, validate_reply, '分批', max_retries=2)
     except (ValueError, OSError) as exc:
         logger.error('纯LLM分批失败：%s', exc)
         raise

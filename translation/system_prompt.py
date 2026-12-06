@@ -37,7 +37,7 @@ LATER_BATCH_PROMPT = """INCREMENTAL UPDATE
 """
 
 REPAIR_PROMPT = """REPAIR REQUEST
-The files you returned for this batch did not pass the target toolchain. The diagnostics below come from compiling or collecting the cumulative public tests against your files.
+The files you returned for this batch did not pass the target toolchain or cumulative public tests. The diagnostics below come from compiling, collecting, or running the cumulative public tests against your files.
 
 DIAGNOSTICS
 {diagnostics}

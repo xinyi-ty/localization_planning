@@ -8,7 +8,7 @@ from urllib.error import HTTPError
 
 from localization.codegraph import symbol_identity, symbol_key
 from localization.file_context import SourceText
-from localization.llm import ReplyFormatError, _call_model, json_response, request_with_format_repair
+from localization.llm import ReplyFormatError, _call_model, json_response, request_with_feedback
 
 from .system_prompt import build_repair_messages, build_translation_messages
 from .target_project import PublishedTranslation
@@ -197,13 +197,17 @@ def _request_files(
     prefix: str,
     precheck: Callable[[dict], None] | None = None,
 ) -> dict:
-    """请求模型、按格式修正一次并写入通过校验的业务源码。"""
+    """请求模型、按统一反馈机制重试并写入通过校验的业务源码。"""
+    attempt = 0
+
     def send(request_messages: list[dict[str, str]]) -> dict:
-        # 首份请求与格式修正各有独立日志，修正轮整体使用自己的前缀，不覆盖首份翻译请求。
+        nonlocal attempt
+        attempt += 1
+        # 首份请求与各次格式反馈各有独立日志，避免互相覆盖。
         if prefix == "translation":
-            name = "translation" if len(request_messages) == len(messages) else "translation_repair"
+            name = "translation" if attempt == 1 else ("translation_repair" if attempt == 2 else f"translation_repair_{attempt}")
         else:
-            name = prefix if len(request_messages) == len(messages) else f"{prefix}_format"
+            name = prefix if attempt == 1 else (f"{prefix}_format" if attempt == 2 else f"{prefix}_format_{attempt}")
         request = json.dumps(request_messages, ensure_ascii=False, indent=2).encode("utf-8")
         (logs / f"{name}_request.json").write_bytes(request)
         try:
@@ -225,7 +229,7 @@ def _request_files(
             precheck(response)
         return validated_files(response, project, target_language, number, entries, target_files)
 
-    (files, implemented), _ = request_with_format_repair(messages, validate, "翻译", send=send)
+    (files, implemented), _ = request_with_feedback(messages, validate, "翻译", max_retries=2, send=send)
     for path, raw in files.items():
         path.parent.mkdir(parents=True, exist_ok=True)
         mode = "wb" if path.relative_to(project).as_posix() in target_files else "xb"

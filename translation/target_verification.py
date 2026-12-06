@@ -13,7 +13,7 @@ from localization.config import SDK_LANGUAGES, public_directories
 from localization.public_test_analysis import indexed_test_key
 
 from .build_config import rust_modules
-from .diagnostics import contract_failure, extract_diagnostics
+from .diagnostics import extract_diagnostics, test_failure_diagnostics
 
 TestIdentity = tuple[str, str]
 
@@ -212,7 +212,9 @@ def run_target_tests(
             subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT, timeout=240, check=True)
         except subprocess.CalledProcessError as exc:
             failure = RuntimeError(f"容器公测命令失败，退出码 {exc.returncode}，详见 {log}")
-            failure.contract_diagnostics = contract_failure(language, log)
+            diagnostics = test_failure_diagnostics(language, log)
+            failure.repair_diagnostics = diagnostics
+            failure.contract_diagnostics = diagnostics
             raise failure from exc
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise RuntimeError(f"容器公测未完成，详见 {log}") from exc
@@ -242,7 +244,11 @@ def run_target_tests(
         missing = sorted(set(expected) - set(observed))
         extra = sorted(set(observed) - set(expected))
     if not results or missing or extra or failed:
-        raise RuntimeError(
+        failure = RuntimeError(
             f"公测报告未通过：缺少 {missing}，额外 {extra}，失败或跳过 {sorted(failed)}，详见 {log}"
         )
+        diagnostics = test_failure_diagnostics(language, log)
+        failure.repair_diagnostics = diagnostics
+        failure.contract_diagnostics = diagnostics
+        raise failure
     return {"passed_cases": sorted(observed), "passed_instances": len(results)}

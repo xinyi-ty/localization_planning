@@ -187,53 +187,49 @@ def run_repository(config: dict) -> dict:
                 )
                 batch_summary.update(translation)
 
-                # 编译诊断回灌：产物无法编译时把诊断交回模型修正，最多 MAX_REPAIR_ROUNDS 次。
-                for repair_round in range(1, MAX_REPAIR_ROUNDS + 1):
+            repair_round = 0
+            deferred_reuse = None
+            while True:
+                if located is not None:
                     phase = "编译探测"
                     diagnostics = probe_compilation(
                         locator.target, cumulative_cases, candidate, batch_logs,
                     )
-                    if not diagnostics:
-                        break
-                    phase = f"编译诊断修正 {repair_round}"
-                    translation = translate_repair(
-                        batch_input, candidate, test_paths, build_files, batch_logs,
-                        published, target_dependencies, diagnostics, repair_round,
-                    )
-                    batch_summary["repairs"] = batch_summary.get("repairs", 0) + 1
-                    batch_summary.update(translation)
-                else:
-                    # 修正次数用尽仍无法编译，交给累计公测阶段按原流程报告失败。
-                    phase = "编译探测"
-                    probe_compilation(locator.target, cumulative_cases, candidate, batch_logs)
+                    if diagnostics and repair_round < MAX_REPAIR_ROUNDS:
+                        repair_round += 1
+                        phase = f"编译诊断修正 {repair_round}"
+                        translation = translate_repair(
+                            batch_input, candidate, test_paths, build_files, batch_logs,
+                            published, target_dependencies, diagnostics, repair_round,
+                        )
+                        batch_summary["repairs"] = batch_summary.get("repairs", 0) + 1
+                        batch_summary.update(translation)
+                        continue
 
-            phase = "累计公测验证"
-            deferred_reuse = None
-            for repair_round in range(1, MAX_REPAIR_ROUNDS + 1):
+                phase = "累计公测验证"
                 try:
                     tested = run_target_tests(
                         locator.target, cumulative_cases, paths.original_tests, candidate,
                         batch_logs, locator.graph,
                     )
+                    break
                 except RuntimeError as exc:
-                    diagnostics = getattr(exc, "contract_diagnostics", None)
-                    # 仅契约类错误回灌；断言失败属于实现语义问题，按原流程失败。
-                    if located is None or not diagnostics or repair_round == MAX_REPAIR_ROUNDS:
-                        # 后续无映射批次若因引用尚未翻译的新符号导致复用公测失败，且仍有后续批次时延后合并翻译。
-                        if located is None and number < last_batch:
+                    if located is None:
+                        if number < last_batch:
                             deferred_reuse = str(exc)
                             break
                         raise
-                    phase = f"运行期契约修正 {repair_round}"
+                    diagnostics = getattr(exc, "repair_diagnostics", None) or getattr(exc, "contract_diagnostics", None)
+                    if not diagnostics or repair_round >= MAX_REPAIR_ROUNDS:
+                        raise
+                    repair_round += 1
+                    phase = f"测试诊断修正 {repair_round}"
                     translation = translate_repair(
                         batch_input, candidate, test_paths, build_files, batch_logs,
                         published, target_dependencies, diagnostics, repair_round,
                     )
                     batch_summary["repairs"] = batch_summary.get("repairs", 0) + 1
                     batch_summary.update(translation)
-                    phase = "累计公测验证"
-                    continue
-                break
             if deferred_reuse is not None:
                 _defer("defer_reuse_failure", {"reuse_error": deferred_reuse})
                 continue

@@ -1,4 +1,4 @@
-"""共享模型配置、HTTP调用与JSON回复检查。"""
+"""共享模型配置、HTTP调用与反馈重试。"""
 from collections.abc import Callable
 import json
 import logging
@@ -6,8 +6,10 @@ import math
 import os
 from pathlib import Path
 import re
+import time
 from typing import TypeVar
 from urllib import request
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit, urlunsplit
 
 from dotenv import dotenv_values
@@ -15,6 +17,12 @@ from dotenv import dotenv_values
 T = TypeVar('T')
 logger = logging.getLogger(__name__)
 ENV_FILE = Path(__file__).resolve().parent.parent / '.env'
+
+TRANSPORT_MAX_RETRIES = 2
+TRANSPORT_BACKOFF_SECONDS = (1.0, 2.0)
+TRANSIENT_HTTP_STATUS = frozenset({429, 500, 502, 503, 504})
+DEFAULT_FEEDBACK_RETRIES = 2
+FEEDBACK_REPLY_LIMIT = 1200
 
 
 def load_model_settings(env_file=None):
@@ -44,19 +52,38 @@ def load_model_settings(env_file=None):
 
 
 def _call_model(messages):
-    """读取.env配置并调用模型，返回回复内容、结束原因和用量。"""
+    """读取.env配置并调用模型，对瞬时网络/服务异常做有限退避重试。"""
     settings = load_model_settings()
     payload = {'model': settings['model'], 'messages': messages,
                'temperature': settings['temperature'], 'max_tokens': settings['max_tokens']}
     if settings['thinking']:
         payload['thinking'] = {'type': settings['thinking']}
-    req = request.Request(settings['endpoint'], data=json.dumps(payload).encode(), method='POST',
-        headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + settings['key']})
-    with request.urlopen(req, timeout=settings['timeout']) as response:
+    body = json.dumps(payload).encode()
+    for attempt in range(TRANSPORT_MAX_RETRIES + 1):
+        req = request.Request(
+            settings['endpoint'], data=body, method='POST',
+            headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + settings['key']},
+        )
         try:
-            raw = json.load(response)
-        except (ValueError, UnicodeError) as exc:
-            raise OSError('模型接口未返回有效JSON') from exc
+            with request.urlopen(req, timeout=settings['timeout']) as response:
+                try:
+                    raw = json.load(response)
+                except (ValueError, UnicodeError) as exc:
+                    raise OSError('模型接口未返回有效JSON') from exc
+            break
+        except HTTPError as exc:
+            if exc.code not in TRANSIENT_HTTP_STATUS or attempt >= TRANSPORT_MAX_RETRIES:
+                raise
+            delay = TRANSPORT_BACKOFF_SECONDS[attempt]
+            logger.warning('模型接口返回瞬时状态 %s，%.1fs 后第 %d 次重试', exc.code, delay, attempt + 1)
+            time.sleep(delay)
+        except (URLError, TimeoutError) as exc:
+            if attempt >= TRANSPORT_MAX_RETRIES:
+                raise
+            delay = TRANSPORT_BACKOFF_SECONDS[attempt]
+            logger.warning('模型接口传输异常（%s），%.1fs 后第 %d 次重试', exc, delay, attempt + 1)
+            time.sleep(delay)
+
     choices = raw.get('choices') if isinstance(raw, dict) else None
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
         raise OSError('模型接口响应缺少choices')
@@ -65,6 +92,14 @@ def _call_model(messages):
         raise OSError('模型接口响应缺少文本content')
     return {'content': message['content'], 'finish_reason': choices[0].get('finish_reason'),
             'usage': raw.get('usage')}
+
+
+class FeedbackError(ValueError):
+    """模型已完成输出，但未通过格式或阶段校验，可反馈重试。"""
+
+
+class ReplyFormatError(FeedbackError):
+    """模型已完成输出，但回复格式未满足约定。"""
 
 
 def _json_object(pairs):
@@ -77,10 +112,6 @@ def _json_object(pairs):
     return result
 
 
-class ReplyFormatError(ValueError):
-    """模型已完成输出，但回复格式未满足约定。"""
-
-
 def json_response(response: dict, *, expected: type[dict] | type[list] = dict) -> dict | list:
     """接受裸 JSON 或包住整个回复的一个 json 代码块。"""
     if not isinstance(response, dict) or 'content' not in response:
@@ -91,37 +122,81 @@ def json_response(response: dict, *, expected: type[dict] | type[list] = dict) -
     if isinstance(content, str):
         fenced = re.fullmatch(r'```json[ \t]*\r?\n(.*?)\r?\n[ \t]*```', content.strip(),
                               flags=re.DOTALL | re.IGNORECASE)
+        raw_text = fenced[1] if fenced else content
         try:
-            content = json.loads(fenced[1] if fenced else content, object_pairs_hook=_json_object)
+            content = json.loads(raw_text, object_pairs_hook=_json_object)
         except json.JSONDecodeError as exc:
-            raise ReplyFormatError(f'模型JSON格式无效：{exc}') from exc
+            snippet = raw_text[max(0, exc.pos - 40):exc.pos + 40].replace('\n', '\\n')
+            raise ReplyFormatError(f'模型JSON格式无效：{exc}；出错位置附近：{snippet!r}') from exc
     if not isinstance(content, expected):
         raise ReplyFormatError('模型须返回JSON对象' if expected is dict else '模型须返回JSON数组')
     return content
+
+
+def _default_feedback_messages(
+    messages: list[dict[str, str]],
+    response: dict,
+    exc: FeedbackError,
+    attempt: int,
+) -> list[dict[str, str]]:
+    """构造统一反馈消息，附带上一轮截断片段与精确报错。"""
+    notes = getattr(exc, '__notes__', ())
+    detail = '\n'.join([str(exc), *notes]) if notes else str(exc)
+    raw = response.get('content')
+    preview = raw if isinstance(raw, str) else json.dumps(raw, ensure_ascii=False)
+    if len(preview) > FEEDBACK_REPLY_LIMIT:
+        preview = preview[:FEEDBACK_REPLY_LIMIT] + '...(truncated)'
+    return [
+        *messages,
+        {'role': 'assistant', 'content': preview},
+        {
+            'role': 'user',
+            'content': (
+                f'Your previous reply (attempt {attempt + 1}) failed validation:\n{detail}\n'
+                'Fix the reported issue and return the complete answer again in the exact JSON format required above. '
+                'Omit Markdown fences and explanations.'
+            ),
+        },
+    ]
+
+
+def request_with_feedback(
+    messages: list[dict[str, str]],
+    validate: Callable[[dict], T],
+    stage: str,
+    *,
+    max_retries: int = DEFAULT_FEEDBACK_RETRIES,
+    send: Callable[[list[dict[str, str]]], dict] | None = None,
+    build_feedback: Callable[[list[dict[str, str]], dict, FeedbackError, int], list[dict[str, str]]] | None = None,
+) -> tuple[T, dict]:
+    """统一执行模型请求与校验反馈重试，仅对可修正的 FeedbackError 重试。"""
+    send = send or _call_model
+    make_feedback = build_feedback or _default_feedback_messages
+    current_messages = messages
+    for attempt in range(max_retries + 1):
+        response = send(current_messages)
+        try:
+            result = validate(response)
+            if attempt > 0:
+                logger.info('%s反馈修正第 %d 次通过：%r', stage, attempt, response)
+            return result, response
+        except FeedbackError as exc:
+            if attempt >= max_retries or response.get('finish_reason') not in (None, 'stop'):
+                logger.error('%s反馈修正未通过（已尝试 %d 次）：%s。最后回复：%r',
+                             stage, attempt + 1, exc, response)
+                raise
+            logger.warning('%s未通过校验，发起第 %d 次反馈修正：%s。原回复：%r',
+                           stage, attempt + 1, exc, response)
+            current_messages = make_feedback(messages, response, exc, attempt)
+        except ValueError as exc:
+            logger.error('%s校验异常中止：%s。回复：%r', stage, exc, response)
+            raise
+    raise AssertionError('不可达分支')
 
 
 def request_with_format_repair(
     messages: list[dict[str, str]], validate: Callable[[dict], T], stage: str,
     *, send: Callable[[list[dict[str, str]]], dict] | None = None,
 ) -> tuple[T, dict]:
-    """对已完成但格式无效的回复反馈一次，内容校验失败交给调用方。"""
-    send = send or _call_model
-    response = send(messages)
-    try:
-        return validate(response), response
-    except ReplyFormatError as exc:
-        logger.warning('%s回复格式无效，交给模型修正一次：%s。原回复：%r', stage, exc, response)
-        correction = {
-            'role': 'user',
-            'content': f'The previous reply failed output-format validation: {exc}\n'
-                       'Return the complete answer again in the exact JSON format required above. '
-                       'Omit Markdown fences and explanations.',
-        }
-    response = send([*messages, correction])
-    try:
-        result = validate(response)
-    except ValueError as exc:
-        logger.error('%s格式修正后未通过：%s。修正回复：%r', stage, exc, response)
-        raise
-    logger.info('%s格式修正回复：%r', stage, response)
-    return result, response
+    """兼容旧调用入口：委托给统一反馈执行器（最多 1 次重试）。"""
+    return request_with_feedback(messages, validate, stage, max_retries=1, send=send)

@@ -17,7 +17,8 @@ from .codegraph import CodeGraph, IndexIdentity, index_identity, index_key, symb
 from .config import load_config
 from .file_context import check_snapshot, code_text
 from .prompts import (
-    MAPPING_RECONFIRM_PROMPT, MAPPING_REVIEW_PROMPT, SOURCE_TEST_REVIEW_PROMPT, build_messages,
+    MAPPING_RECONFIRM_PROMPT, MAPPING_REVIEW_PROMPT, SOURCE_TEST_RECONFIRM_PROMPT, SOURCE_TEST_REVIEW_PROMPT,
+    build_messages,
 )
 from .public_test_analysis import (
     call_evidence, is_test, reference_identity, required_units, test_label, unit_evidence, unit_identity,
@@ -395,6 +396,9 @@ def _direct_call_evidence(context: str, candidates: list[dict]) -> list[list[dic
     return evidence
 
 
+SOURCE_TEST_FALLBACK_MIN_SCORE = 0.5
+
+
 def verify_candidates(case, context, candidates, records, source_language, target_language, evidence):
     """使用已有函数原文核验候选，仅将有效编号转换回三元key。"""
     payload = {'source_language': source_language, 'target_language': target_language,
@@ -412,7 +416,9 @@ def verify_candidates(case, context, candidates, records, source_language, targe
             {**candidate, 'direct_call_evidence': hits}
             for candidate, hits in zip(payload['candidates'], direct, strict=True)
         ]
-        selected, usage = reconfirm_numbers(payload, len(candidates), case)
+        selected, usage = _reconfirm_candidates(
+            MAPPING_RECONFIRM_PROMPT, payload, len(candidates), '映射二次核验', case,
+        )
         if not selected:
             return []
     result = [index_key(candidates[i - 1]) for i in selected]
@@ -421,6 +427,7 @@ def verify_candidates(case, context, candidates, records, source_language, targe
 
 
 def verify_source_tests(case, context, shortlist, results, records, source_language, target_language):
+    """核验召回的原语言测试；首次为空时逐条复核，仍为空且高分时兜底采用 Top-1。"""
     payload = {'source_language': source_language, 'target_language': target_language,
                'case': case, 'test_context': context, 'source_tests': [
                    {'number': i, 'key': symbol_key(test), 'source': records[index_identity(test)]['source'],
@@ -428,6 +435,17 @@ def verify_source_tests(case, context, shortlist, results, records, source_langu
                     'call_evidence': evidence}
                    for i, (test, (entries, evidence)) in enumerate(zip(shortlist, results), 1)]}
     selected, _ = review_numbers(SOURCE_TEST_REVIEW_PROMPT, payload, len(shortlist), '原测试')
+    if not selected and shortlist:
+        selected, _ = _reconfirm_candidates(
+            SOURCE_TEST_RECONFIRM_PROMPT, payload, len(shortlist), '原测试二次核验', case,
+        )
+        if not selected:
+            top_score = float(shortlist[0].get('score', 0.0))
+            if top_score >= SOURCE_TEST_FALLBACK_MIN_SCORE:
+                logger.warning('原测试二次核验仍未确认候选，按最高分 %.3f 兜底采用 Top-1 原测试 case=%s test=%s',
+                               top_score, case, symbol_key(shortlist[0]))
+                return [shortlist[0]]
+            return []
     return [shortlist[i - 1] for i in selected]
 
 
@@ -440,11 +458,11 @@ def parse_review_numbers(response: dict) -> list[int]:
 
 
 def validate_review_numbers(numbers: list[int], count: int) -> None:
-    """拒绝越界或重复编号。"""
+    """拒绝越界或重复编号，交由统一反馈机制重试。"""
     if any(not 1 <= number <= count for number in numbers):
-        raise ValueError(f'候选编号须在 1 到 {count} 之间')
+        raise llm.FeedbackError(f'候选编号须在 1 到 {count} 之间')
     if len(set(numbers)) != len(numbers):
-        raise ValueError('模型回复包含重复候选编号')
+        raise llm.FeedbackError('模型回复包含重复候选编号')
 
 
 def parse_reconfirm_decisions(response: dict, count: int) -> list[int]:
@@ -469,30 +487,43 @@ def parse_reconfirm_decisions(response: dict, count: int) -> list[int]:
     return selected
 
 
-def reconfirm_numbers(payload: dict, count: int, case) -> tuple[list[int], dict | None]:
-    """首次核验为空时的逐候选复核，仍无候选则视为放弃。"""
-    messages = build_messages(MAPPING_RECONFIRM_PROMPT, payload)
+def _reconfirm_candidates(
+    prompt: str, payload: dict, count: int, stage: str, case,
+) -> tuple[list[int], dict | None]:
+    """首次核验为空时的统一逐候选复核，回复无效或仍为空时放弃该阶段。"""
+    messages = build_messages(prompt, payload)
     try:
-        selected, response = llm.request_with_format_repair(
-            messages, lambda reply: parse_reconfirm_decisions(reply, count), f'映射二次核验 case={case}')
+        selected, response = llm.request_with_feedback(
+            messages, lambda reply: parse_reconfirm_decisions(reply, count), f'{stage} case={case}', max_retries=2,
+        )
     except OSError as exc:
-        exc.add_note(f'映射二次核验调用失败 case={case}')
+        exc.add_note(f'{stage}调用失败 case={case}')
         raise
     except ValueError as exc:
         # 二次核验自身回复无效时不再上抛，避免把可继续的映射流程整体中断。
-        logger.warning('映射二次核验回复无效，放弃该用例 case=%s：%s', case, exc)
+        logger.warning('%s回复无效，放弃本次复核 case=%s：%s', stage, case, exc)
         return [], None
     if not selected:
-        logger.warning('映射二次核验仍未确认候选，放弃该用例 case=%s', case)
+        logger.warning('%s仍未确认候选 case=%s', stage, case)
     return selected, response.get('usage')
+
+
+def reconfirm_numbers(payload: dict, count: int, case) -> tuple[list[int], dict | None]:
+    """兼容原有映射二次核验入口。"""
+    return _reconfirm_candidates(MAPPING_RECONFIRM_PROMPT, payload, count, '映射二次核验', case)
 
 
 def review_numbers(prompt: str, payload: dict, count: int, stage: str) -> tuple[list[int], dict | None]:
     case = payload['case']
     messages = build_messages(prompt, payload)
+
+    def validate(reply: dict) -> list[int]:
+        numbers = parse_review_numbers(reply)
+        validate_review_numbers(numbers, count)
+        return numbers
+
     try:
-        selected, response = llm.request_with_format_repair(messages, parse_review_numbers, f'{stage}核验 case={case}')
-        validate_review_numbers(selected, count)
+        selected, response = llm.request_with_feedback(messages, validate, f'{stage}核验 case={case}', max_retries=2)
     except OSError as exc:
         exc.add_note(f'{stage}核验调用失败 case={case}')
         raise
