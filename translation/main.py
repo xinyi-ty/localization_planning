@@ -7,6 +7,7 @@ import json
 import logging
 from pathlib import Path
 import shutil
+import sys
 
 from localization import Localization
 from localization.config import load_config, pair_name, public_directories, repository
@@ -30,6 +31,24 @@ class RepositoryPaths:
 
 # 编译或运行期契约诊断的回灌次数上限，超过后按原流程报告失败。
 MAX_REPAIR_ROUNDS = 2
+
+
+logger = logging.getLogger("translation.main")
+
+
+def _configure_logging() -> None:
+    """在终端仅输出主流程精简进度与告警；定位模块的 INFO 详细日志保留在 localization.log。"""
+    fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", "%H:%M:%S")
+    for name, level in (("translation", logging.INFO), ("localization", logging.WARNING)):
+        pkg_logger = logging.getLogger(name)
+        pkg_logger.setLevel(level)
+        pkg_logger.propagate = False
+        if not any(isinstance(h, logging.StreamHandler) and getattr(h, "stream", None) is sys.stderr
+                   for h in pkg_logger.handlers):
+            handler = logging.StreamHandler(sys.stderr)
+            handler.setLevel(level)
+            handler.setFormatter(fmt)
+            pkg_logger.addHandler(handler)
 
 
 def write_summary(path: Path, summary: dict) -> None:
@@ -64,11 +83,16 @@ def _locate_batch_work(
     last_passed_batch: int | None,
     last_batch: int,
     batch_summary: dict,
+    batch_logs: Path,
 ) -> dict | None:
-    """执行本批映射与源码切片；无确认入口时在末批显式失败，其余交由上层推迟或复用。"""
+    """执行本批映射与源码切片并落盘记录；无确认入口时在末批显式失败，其余交由上层推迟或复用。"""
     functions = locator.map_tests(repo_name, {number: effective_new_cases})[number]
+    write_summary(batch_logs / "mapping.json", {
+        "batch": number, "cases": effective_new_cases, "functions": functions,
+    })
     if functions:
         ranges = locator.extract_source(repo_name, functions)
+        write_summary(batch_logs / "source_ranges.json", ranges)
         if not ranges.get("entry_units"):
             raise ValueError(f"{repo_name} 第 {number} 批源码获取未返回入口范围")
         return {"source_functions": functions, "source_ranges": ranges}
@@ -183,10 +207,20 @@ def run_repository(config: dict) -> dict:
         )
         summary.update(repository=repo_name, translation_pair=pair, target_project=str(paths.target))
 
-        # 部分定位接口用空结果报告失败，保留接口本身写出的诊断。
+        # 开启 INFO 级记录以便终端与 localization.log 同步看到定位和模型进度。
+        loc_logger = logging.getLogger("localization")
+        prev_loc_level = loc_logger.level
+        if loc_logger.level == logging.NOTSET or loc_logger.level > logging.INFO:
+            loc_logger.setLevel(logging.INFO)
         graph_log = logging.FileHandler(logs / "localization.log", encoding="utf-8")
-        logging.getLogger("localization").addHandler(graph_log)
+        loc_logger.addHandler(graph_log)
+        total_batches = 0
 
+        def _set_phase(name: str) -> None:
+            nonlocal phase
+            phase = name
+
+        logger.info("[%s] 开始处理（%s）", repo_name, pair)
         phase = "复制仓库到工作区"
         # 原公测供后续批次核对位置，索引始终在工作区重建。
         ignore_index = shutil.ignore_patterns(".codegraph")
@@ -199,6 +233,9 @@ def run_repository(config: dict) -> dict:
         # 2. 确定全仓分批，组装迭代器由批次循环按需推进。
         phase = "分批"
         batches = locator.plan_tests(pair, repo_name)
+        total_batches = len(batches)
+        write_summary(logs / "plan.json", batches)
+        logger.info("[%s] 共 %d 批", repo_name, total_batches)
         test_roots = public_directories(paths.original_tests)
         assembled_rounds = locator.iter_assembled_tests(batches, test_roots, output_dir=assembly)
         summary["batches"] = dict.fromkeys(batches, "not_run")
@@ -225,6 +262,10 @@ def run_repository(config: dict) -> dict:
             round_number, assembled_files = next(assembled_rounds)
             if round_number != number:
                 raise RuntimeError(f"组装轮次 {round_number} 与当前批次 {number} 不一致")
+            assembled = assembly / f"round_{number:03d}" / "target_project"
+            write_summary(batch_logs / "assembly.json", {
+                "round": number, "directory": str(assembled), "files": [str(f) for f in assembled_files],
+            })
 
             phase = "本批映射和源码获取"
             cumulative_cases.extend(new_cases)
@@ -235,9 +276,10 @@ def run_repository(config: dict) -> dict:
                 batch_summary["remapped_pending_cases"] = len(pending_cases)
             located = _locate_batch_work(
                 locator, repo_name, number, effective_new_cases,
-                summary["last_passed_batch"], last_batch, batch_summary,
+                summary["last_passed_batch"], last_batch, batch_summary, batch_logs,
             )
             if located is None and summary["last_passed_batch"] is None:
+                logger.info("[%s] %d/%d 批已推迟", repo_name, number, total_batches)
                 _record_deferred_batch(
                     new_cases, pending_cases, batch_summary, summary, batch_logs, logs,
                     number, phase, "defer_until_first_mapping",
@@ -246,7 +288,6 @@ def run_repository(config: dict) -> dict:
 
             phase = "准备候选工程"
             candidate = batch_logs / "target_project"
-            assembled = assembly / f"round_{number:03d}" / "target_project"
             test_paths = prepare_candidate(
                 assembled, assembled_files, candidate, paths.target, published.files,
             )
@@ -287,16 +328,13 @@ def run_repository(config: dict) -> dict:
                 )
                 batch_summary.update(translation)
 
-            def _set_phase(name: str) -> None:
-                nonlocal phase
-                phase = name
-
             tested, deferred_reuse = _verify_and_repair_batch(
                 locator, paths, repo_name, number, last_batch, cumulative_cases, effective_new_cases,
                 candidate, test_paths, build_files, batch_logs, published,
                 batch_input, target_dependencies, batch_summary, _set_phase,
             )
             if deferred_reuse is not None:
+                logger.info("[%s] %d/%d 批已推迟（复用前批未通过）", repo_name, number, total_batches)
                 _record_deferred_batch(
                     new_cases, pending_cases, batch_summary, summary, batch_logs, logs,
                     number, phase, "defer_reuse_failure", {"reuse_error": deferred_reuse},
@@ -305,6 +343,8 @@ def run_repository(config: dict) -> dict:
             batch_summary.update(tested)
 
             phase = "发布本批结果"
+            logger.info("[%s] %d/%d 批已完成（通过 %d 个测试实例）",
+                        repo_name, number, total_batches, tested.get("passed_instances", 0))
             previous = batch_logs / "previous_target_project"
             publish_project(candidate, paths.target, previous)
             pending_cases.clear()
@@ -319,13 +359,12 @@ def run_repository(config: dict) -> dict:
             if previous.exists():
                 shutil.rmtree(previous)
 
-        # 4. 所有批次发布后清理组装暂存目录。
+        # 4. 保留各轮组装产物供排查，写入最终仓库结果。
         number, batch_logs = None, None
-        phase = "清理组装临时目录"
-        shutil.rmtree(assembly)
         phase = "保存仓库结果"
         summary["status"] = "passed"
         write_summary(logs / "summary.json", summary)
+        logger.info("[%s] 全部 %d 批已完成", repo_name, total_batches)
         return summary
     except Exception as exc:
         # 仓库入口记录当前进度，再保留原异常和堆栈交给调用者。
@@ -353,13 +392,16 @@ def run_repository(config: dict) -> dict:
         raise
     finally:
         if graph_log is not None:
-            logging.getLogger("localization").removeHandler(graph_log)
+            loc_logger = logging.getLogger("localization")
+            loc_logger.removeHandler(graph_log)
+            loc_logger.setLevel(prev_loc_level)
             graph_log.close()
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.parse_args()
+    _configure_logging()
     print(json.dumps(run_repository(load_config()), ensure_ascii=False, indent=2))
 
 
