@@ -4,7 +4,7 @@ FROM ubuntu:24.04
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
        ca-certificates python3 python3-venv \
-       cmake g++ make libgtest-dev \
+       cmake g++ make libgtest-dev libssl-dev libicu-dev zlib1g-dev nlohmann-json3-dev \
        openjdk-17-jdk-headless maven dotnet-sdk-8.0 \
     && rm -rf /var/lib/apt/lists/*
 

@@ -292,3 +292,88 @@ source_bundle = locator.extract_source(
     [{"filePath": "src/Service.java", "name": "run", "startLine": 10}],
 )
 ```
+
+---
+
+## 系统工作流程
+
+系统采用**“一次全仓分批、逐批增量交付、累计公测验收”**的闭环流水线，核心入口位于 `translation/main.py` 的 `run_repository`
+
+### 端到端主流程
+
+```text
+准备隔离工作区（复制 source_project 与 target_project，忽略 .codegraph）
+  │
+  ▼
+[1] 测试分批（plan_tests）────────► 校验全用例覆盖、无重复、无跨批前向依赖（失败最多反馈修正 2 次）
+  │                                  输出：logs/<翻译对>/<仓库>/plan.json
+  ▼
+按批号顺序循环（batch = 1 .. N）：
+  ├─► [2] 累计公测组装 ────────────► 固定第 1..batch 批锚点，屏蔽后续批用例；语法/引用/同构核验（最多修正 2 次）
+  │                                  输出：assembly/round_NNN/ 与 batch_NNN/assembly.json
+  ├─► [3] 跨语言测试映射 ──────────► 源测试发现 + Jina/符号混合召回 + LLM 两阶段核验（初筛 + 逐候选复核）+ 兜底
+  │     │                            输出：batch_NNN/mapping.json
+  │     ├─ 无确认源函数 & 尚无已发布译文 & 非末批 ──► 推迟本批，待映射用例并入下一批（defer_until_first_mapping）
+  │     └─ 无确认源函数 & 已有已发布译文 ────────────► 复用前批译文直接进入累计公测验证（reuse_previous）
+  ├─► [4] 源码与依赖获取 ──────────► 三元 key 匹配 + CodeGraph 调用链与原文导入追踪 + 快照校验
+  │                                  输出：batch_NNN/source_ranges.json
+  ├─► [5] 批次翻译与合同校验 ──────► 生成构建配置与目标依赖上下文 -> LLM 翻译 -> 路径/布局/语法安全校验（最多修正 2 次）
+  │                                  输出：batch_NNN/translation_request.json 与 translation_response.json
+  ├─► [6] 编译探测与诊断修复 ──────► Docker probe 只编译/收集本批累计公测；有错则触发 translate_repair（最多 2 轮）
+  ├─► [7] Docker 累计公测验收 ─────► 运行第 1..batch 批全部公测用例；若复用前批失败且无诊断可修则回退推迟，否则带诊断修正（最多 2 轮）
+  └─► [8] 发布正式目标工程 ────────► 仅在累计公测全部通过后，覆盖发布到 workspace/.../target_project/，记录已实现源符号
+```
+
+### 各阶段逻辑、核验机制与失败重试
+
+#### 1. 通用 LLM 请求与重试基座（`localization/llm.py`）
+
+- **传输层重试**：对瞬时 HTTP 状态码及网络异常自动退避重试，上限为 `TRANSPORT_MAX_RETRIES = 2` 次
+- **校验反馈循环（`request_with_feedback`）**：每次模型返回后立即执行业务校验；若抛出可修正的 `FeedbackError` 且模型回复未截断（`finish_reason` 为正常结束），则把具体错误原因拼入下一轮对话要求修正，默认最多修正 `2` 次；遇到不可恢复的 `ValueError` 或截断回复时直接中止报错
+
+#### 2. 测试分批（`public_test_plan.py`）
+
+- **输入与生成**：提取全量公测用例清单、公测源文件原文及静态调用关系，由 LLM 一次生成由浅入深的多批测试计划
+- **核验机制**：
+  - 验证回复 JSON 格式合法、批号连续有效
+  - 校验全仓所有目标公测用例 **100% 覆盖、不遗漏、不重复**
+  - 校验依赖方向合法：禁止“前批用例调用或依赖后批用例”，发现跨批前向依赖时定位具体调用关系并打回
+- **失败重试**：未通过核验时通过 `request_with_feedback`（`max_retries=2`）将缺失/重复/违规依赖诊断返回给模型重排，仍失败则抛出异常中止流程
+
+#### 3. 累计公测组装（`assembly_constraints.py`、`assembly_render.py`、`assembly.py`）
+
+- **输入与生成**：对第 `k` 批，综合第 `1..k` 批新增及历史累计用例，先由程序计算固定锚点（必须保留的行区间）与安全声明边界，屏蔽第 `k+1..N` 批后续用例；再由 LLM 选择必需的辅助函数、夹具和导入范围，程序按原文顺序合并渲染并补回或裁剪跨语言导入绑定
+- **核验机制**：
+  - 检查文件覆盖完整、所选行号区间不越界、不包含被屏蔽的后续批次用例代码
+  - 对生成的测试目录执行语言级语法与符号引用校验（如 Python AST / 符号表检查，Java/C#/C++/Rust 文件与声明结构核验）
+- **失败重试**：校验失败时通过 `request_with_feedback`（`max_retries=2`）携带具体报错信息重建提示词交由模型修正；全部批次完成后保留 `logs/.../assembly/round_NNN/` 供追溯
+
+#### 4. 跨语言测试映射（`mapping_sources.py`、`mapping_retrieval.py`、`mapping_review.py`、`mapping.py`）
+
+- **召回策略**：
+  - 先识别源工程测试文件并沿静态调用链追踪每个源测试直接调用的业务函数与构造函数
+  - 使用 `JinaEmbeddings` 向量相似度结合标识符 Token 重合度加分，对源测试和业务函数进行混合召回（若源测试无调用边或未识别到源测试，自动切换为业务函数直召回）
+- **两阶段核验与兜底**：
+  - **初筛核验**：LLM 从候选列表中筛选相关源测试/源函数编号（校验编号合法性，格式错误最多反馈修正 2 次）
+  - **逐候选复核**：当首次初筛返回空集时，自动触发逐候选二阶段复核（最多 2 次格式修正），减少漏召回
+  - **确定性保底**：若两阶段仍未确认，优先按与目标公测同名的直接调用证据保底，其次在满足最低分数阈值（`0.5`）时按最高综合分兜底采用 Top-1
+- **批次容错流转（`translation/main.py`）**：
+  - 若首批或尚无已发布译文时映射为空，自动把该批用例标记为 `deferred` 并顺延并入下一批一并重新映射；仅当**末批**仍无映射且尚无任何已发布译文时显式报错
+  - 若已有前批通过译文且本批映射为空，则跳过翻译，直接复用前批译文运行累计公测（`reuse_previous`）
+
+#### 5. 源码与依赖获取（`source_extract.py`、`source_dependencies.py`）
+
+- **提取逻辑**：按 `(name, filePath, startLine)` 三元 key 精确定位源函数及所属类，通过 CodeGraph 与文件原文补充成员调用、基类/接口、头文件、跨文件片段（如 C# `partial`、C++ 类外实现）及导入声明
+- **核验机制**：通过 `check_snapshot` 对提取的文件与行号范围执行快照一致性核验，确保范围有效且无合并片段歧义；若 `entry_units` 为空则显式报错，避免无源码上下文盲目翻译
+
+#### 6. 批次翻译、Docker 验证与诊断修复（`batch_contracts.py`、`translate_batch.py`、`target_verification.py`、`translation/main.py`）
+
+- **安全与格式合同校验（`validated_files`）**：
+  - 模型回复必须为合法 JSON 且包含 `files` 与 `implemented` 声明
+  - 严格限制产出文件路径落在目标语言允许的源码布局内（`SOURCE_LAYOUTS`），禁止越界写路径、禁止覆盖本批公测文件或写入构建配置/测试目录
+  - 对产出源码执行基础语法与文本字节校验，不通过时触发 `request_with_feedback`（`max_retries=2`）要求模型重写
+- **编译探测与累计公测修复循环（`MAX_REPAIR_ROUNDS = 2`）**：
+  - 翻译写入候选工程后，先在 Docker 容器 `localization-test:latest` 中执行 `probe_compilation`（仅编译或 pytest 收集）；若产生编译/收集诊断且未达修复上限，立即把诊断信息传给 `translate_repair` 进行针对性修正
+  - 探测通过后执行 `run_target_tests` 运行第 `1..k` 批全部累计公测；若测试失败且提取到可修复诊断（或复用前批在末批带诊断失败），同样触发 `translate_repair`（累计最多 `2` 轮修复）
+  - 中间批若走 `reuse_previous` 复用前批译文运行累计公测失败且无诊断可修，不会直接判全仓失败，而是降级为 `defer_reuse_failure`，将该批用例顺延到下一批一并重新映射和翻译
+- **原子发布策略**：只有当本批**累计公测全部通过**后，`publish_project` 才会把候选工程覆盖发布到正式 `target_project/`；若某批最终失败，已通过的前序正式工程完整保留，失败现场与报告全部留存在 `batch_NNN/` 中

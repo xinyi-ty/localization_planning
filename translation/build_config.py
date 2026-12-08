@@ -98,12 +98,17 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 find_package(GTest CONFIG REQUIRED)
+find_package(Threads REQUIRED)
+find_package(OpenSSL REQUIRED)
+find_package(ICU REQUIRED COMPONENTS uc i18n)
+find_package(ZLIB REQUIRED)
+find_package(nlohmann_json CONFIG REQUIRED)
 file(GLOB_RECURSE public_tests CONFIGURE_DEPENDS public_test/*.cpp public_tests/*.cpp public_test/*.cc public_tests/*.cc public_test/*.cxx public_tests/*.cxx)
 file(GLOB_RECURSE production CONFIGURE_DEPENDS src/*.cpp src/*.cc src/*.cxx)
 enable_testing()
 add_executable(public_suite ${public_tests} ${production})
 target_include_directories(public_suite PRIVATE . src include)
-target_link_libraries(public_suite PRIVATE GTest::gtest_main)
+target_link_libraries(public_suite PRIVATE GTest::gtest_main Threads::Threads OpenSSL::SSL OpenSSL::Crypto ICU::uc ICU::i18n ZLIB::ZLIB nlohmann_json::nlohmann_json)
 add_test(NAME public_suite COMMAND public_suite --gtest_output=xml:${CMAKE_BINARY_DIR}/results.xml)
 """),
     "Rust": ("Cargo.toml", """[package]
