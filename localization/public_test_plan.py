@@ -9,6 +9,8 @@ from .prompts import PURE_PLAN_PROMPT, build_messages
 from .public_test_analysis import reference_identity, required_units, unit_identity
 
 logger = logging.getLogger(__name__)
+SOFT_SPLIT_MIN_TOTAL_CASES = 6
+SOFT_SPLIT_MAX_BATCH_CASES = 3
 
 
 def ordered_batches(batches, *, require_contiguous):
@@ -100,13 +102,27 @@ def plan_tests(analysis: dict, graph: CodeGraph) -> dict[int, list[dict]]:
     messages = build_messages(PURE_PLAN_PROMPT, payload)
     linked_cases = [{'case': cases[edge['case']], 'requires': cases[edge['requires']]} for edge in dependencies]
 
+    granularity_checked = False
+
     def validate_reply(response: dict) -> dict[int, list[dict]]:
+        nonlocal granularity_checked
         selected = parse_plan_reply(response)
         try:
             batches = {batch: [cases[number] for number in numbers] for batch, numbers in selected.items()}
         except KeyError as exc:
             raise llm.FeedbackError(f'分批回复包含清单外用例编号：{exc.args[0]}') from exc
-        return validate_plan(batches, list(cases.values()), linked_cases)
+        validated = validate_plan(batches, list(cases.values()), linked_cases)
+        if not granularity_checked and len(cases) >= SOFT_SPLIT_MIN_TOTAL_CASES:
+            oversized = [(no, len(items)) for no, items in validated.items()
+                         if len(items) > SOFT_SPLIT_MAX_BATCH_CASES and len(items) * 2 >= len(cases)]
+            if oversized:
+                granularity_checked = True
+                no, count = oversized[0]
+                raise llm.FeedbackError(
+                    f'第 {no} 批包含 {count} 个用例过多，请按独立功能或文件继续拆分为每批不超过 '
+                    f'{SOFT_SPLIT_MAX_BATCH_CASES} 个用例的小批次，并保持依赖顺序'
+                )
+        return validated
 
     try:
         result, response = llm.request_with_feedback(messages, validate_reply, '分批', max_retries=2)
