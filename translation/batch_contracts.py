@@ -1,26 +1,17 @@
 """批次源码与测试文本切片（含预算裁剪）及产出文件格式/安全合同校验。"""
 import logging
-from pathlib import Path, PurePosixPath
-import re
+from pathlib import Path
 
 from localization.codegraph import symbol_identity, symbol_key
 from localization.file_context import SourceText
 from localization.llm import ReplyFormatError, json_response
 
+from .file_tools import SOURCE_LAYOUTS, create_file, edit_file
+
 
 logger = logging.getLogger(__name__)
 MAX_RESOURCE_TEXT_BYTES = 16_384
 MAX_SOURCE_CONTEXT_CHARS = 60_000
-
-# 输出范围与对应的测试构建配置一致。Python 模块可以位于根目录或包目录。
-SOURCE_LAYOUTS = {
-    "Python": {".": {".py"}},
-    "Java": {"src/main/java": {".java"}},
-    "C#": {"src": {".cs"}},
-    "C++": {"src": {".cpp", ".cc", ".cxx", ".h", ".hpp", ".hh", ".hxx"},
-            "include": {".h", ".hpp", ".hh", ".hxx"}},
-    "Rust": {"src": {".rs"}},
-}
 
 
 def _validated_span(
@@ -126,48 +117,46 @@ def validated_files(
     response: dict, project: Path, language: str, number: int,
     entries: list[dict], target_files: dict[str, str],
 ) -> tuple[dict[Path, bytes], list[dict]]:
-    """检查完整回复与文件写入范围，再交给写入阶段。"""
+    """校验增量协议（create_files + edits）并生成最终待写入的业务源码字节流。"""
     payload = json_response(response)
-    if set(payload) != {"files", "missing", "implemented"}:
-        raise ReplyFormatError("翻译回复须且仅含 files、missing 和 implemented")
-    missing, files = payload["missing"], payload["files"]
+    if set(payload) != {"create_files", "edits", "missing", "implemented"}:
+        raise ReplyFormatError("翻译回复须且仅含 create_files、edits、missing 和 implemented")
+    missing = payload["missing"]
+    create_files_arg, edits_arg = payload["create_files"], payload["edits"]
     if not isinstance(missing, list) or any(not isinstance(v, str) or not v.strip() for v in missing):
         raise ReplyFormatError("missing 必须是非空字符串组成的列表或空列表")
     if missing:
         raise ValueError("模型声明缺少实现：" + "、".join(missing))
-    if not isinstance(files, dict):
-        raise ReplyFormatError("files 须为目标路径到完整源代码的字典")
+    if not isinstance(create_files_arg, dict):
+        raise ReplyFormatError("create_files 须为目标路径到完整源代码的字典")
+    if not isinstance(edits_arg, list):
+        raise ReplyFormatError("edits 须为替换操作字典列表")
 
-    produced = {}
-    for name, source in files.items():
-        if not isinstance(source, str):
-            raise ReplyFormatError(f"业务源码须为字符串：{name!r}")
-        if re.fullmatch(r"```[^\r\n]*\r?\n.*?\r?\n[ \t]*```", source.strip(), re.DOTALL):
-            raise ReplyFormatError(f"业务源码含 Markdown 围栏：{name!r}")
-        path = PurePosixPath(name)
-        if (path.is_absolute() or path.as_posix() != name
-                or any(part.startswith(".") for part in path.parts)
-                or any(char in name for char in "\\:\0")
-                or path.parts[0] in {"public_test", "public_tests", "tests"}):
-            raise ValueError(f"业务源码路径不符合 {language} 工程布局：{name!r}")
-        if not any(path.is_relative_to(root) and path.suffix in suffixes
-                   for root, suffixes in SOURCE_LAYOUTS[language].items()):
-            raise ReplyFormatError(
-                f"业务源码路径不符合 {language} 工程布局，须位于 {sorted(SOURCE_LAYOUTS[language])} 下：{name!r}"
-            )
-        target = project / path
-        if (not target.resolve().is_relative_to(project)
-                or target.is_symlink()
-                or (target.exists() and (name not in target_files or not target.is_file()))
-                or any(parent.is_file() for parent in target.parents if parent != project)):
-            raise ValueError(f"业务源码路径与现有工程或本批写入范围冲突：{name!r}")
-        # Python 包标记允许为空，首批须包含实际业务实现。
-        empty_package = language == "Python" and path.name == "__init__.py"
-        if not source.strip() and not empty_package:
-            raise ReplyFormatError(f"业务源码为空：{name!r}")
-        produced[target] = source.encode("utf-8")
-    if not target_files and not any(source.strip() for source in files.values()):
-        raise ReplyFormatError("首批未返回非空业务源码文件")
+    grouped_edits: dict[str, list[dict]] = {}
+    for item in edits_arg:
+        if (not isinstance(item, dict) or set(item) != {"path", "search", "replace"}
+                or not isinstance(item["path"], str) or not item["path"]):
+            raise ReplyFormatError("edits 中每项须且仅含 path、search 和 replace，且 path 为非空字符串")
+        grouped_edits.setdefault(item["path"], []).append(item)
+
+    overlap = set(create_files_arg) & set(grouped_edits)
+    if overlap:
+        raise ReplyFormatError(f"同一路径不能同时出现在 create_files 和 edits 中：{sorted(overlap)}")
+
+    if not target_files:
+        if grouped_edits:
+            raise ReplyFormatError("首批尚无已有业务文件，edits 必须为空列表 []")
+        if not any(isinstance(source, str) and source.strip() for source in create_files_arg.values()):
+            raise ReplyFormatError("首批未返回非空业务源码文件")
+
+    produced: dict[Path, bytes] = {}
+    existing_paths = set(target_files)
+    for name, source in create_files_arg.items():
+        target, raw = create_file(name, source, project=project, language=language, existing_paths=existing_paths)
+        produced[target] = raw
+    for name, path_edits in grouped_edits.items():
+        target, raw = edit_file(name, path_edits, project=project, language=language, target_files=target_files)
+        produced[target] = raw
     if any(parent in produced for target in produced for parent in target.parents):
         raise ReplyFormatError("模型返回的业务路径同时用作文件和目录")
 

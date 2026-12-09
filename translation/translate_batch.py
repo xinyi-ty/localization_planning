@@ -161,7 +161,7 @@ def translate_repair(
         payload = json_response(response)
         if isinstance(payload.get("missing"), list) and payload["missing"]:
             raise ReplyFormatError(
-                "修正轮不得声明 missing：诊断已指明问题，须在 files 中修复。")
+                "修正轮不得声明 missing：诊断已指明问题，须在 create_files 或 edits 中修复。")
 
     return _request_files(
         messages, project, batch["target_language"], batch["batch"], entries,

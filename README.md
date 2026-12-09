@@ -44,6 +44,7 @@ localization_planning/
    ├─ target_dependencies.py        定位当前公测引用的已交付目标侧业务符号
    ├─ system_prompt.py              翻译与修复系统提示词及构建配置上下文构造
    ├─ batch_contracts.py            批次原文/测试切片裁剪与产出文件安全合同校验
+   ├─ file_tools.py                 增量翻译文件工具（create_file 与 edit_file 局部替换）
    ├─ translate_batch.py            本批翻译/修正请求调度与校验后源码写入
    └─ target_verification.py        调用 Docker 镜像执行累计公测并核对结果报告
 ```
