@@ -43,7 +43,7 @@ case "$language" in
         run "保存公测报告" cp --parents .public-results/results.trx /test_logs/
         ;;
     'C++')
-        run "构建配置" cmake -S . -B build
+        run "构建配置" cmake -S . -B build -G Ninja
         run "编译" cmake --build build --parallel 2
         [[ "$mode" == "probe" ]] && exit 0
         run "公测执行" ctest --test-dir build --output-on-failure

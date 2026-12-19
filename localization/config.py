@@ -1,6 +1,8 @@
 """共享配置读取、语言路由与数据集位置。"""
+from dataclasses import dataclass
 import os
 from pathlib import Path
+import tomllib
 
 import yaml
 
@@ -45,6 +47,66 @@ def repository(root, pair, name):
         raise ValueError("仓库不存在或路径越界：" + str(result))
     return result
 
+
+
+@dataclass(frozen=True)
+class HarborTask:
+    root: Path
+    pair: str
+    repository: str
+    source_language: str
+    target_language: str
+    base_image: str
+    has_public_tests: bool
+    source_dir: Path
+    target_dir: Path
+
+
+def load_harbor_task(root: Path, pair: str, name: str) -> HarborTask:
+    """校验 Harbor 任务元数据并返回隔离后的 source_project / target_project 路径。"""
+    expected_pair = pair_name(pair)
+    repo = repository(root, expected_pair, name)
+    toml_path = repo / "task.toml"
+    if not toml_path.is_file():
+        raise ValueError(f"Harbor 任务缺少 task.toml：{repo}")
+    data = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+    meta = data.get("metadata")
+    if not isinstance(meta, dict):
+        raise ValueError(f"Harbor task.toml 缺少 metadata 段：{toml_path}")
+    source_lang = language(meta.get("source_language"))
+    target_lang = language(meta.get("target_language"))
+    meta_pair = pair_name(meta.get("translation_pair"))
+    if meta_pair != f"{source_lang}_to_{target_lang}" or meta_pair != expected_pair:
+        raise ValueError(
+            f"Harbor 任务语言对不一致：{toml_path} 声明 {meta_pair}（{source_lang}->{target_lang}），期望 {expected_pair}"
+        )
+    base_image = meta.get("base_image")
+    if not isinstance(base_image, str) or not base_image.strip():
+        raise ValueError(f"Harbor task.toml 缺少有效的 base_image：{toml_path}")
+    has_public_tests = meta.get("has_public_tests")
+    if has_public_tests is not True:
+        raise ValueError(
+            f"Harbor 任务无公测（has_public_tests={has_public_tests}），无法按公测分批翻译：{expected_pair}/{name}"
+        )
+    env_dir = (repo / "environment").resolve()
+    try:
+        source_dir = (env_dir / "source_project").resolve(strict=True)
+        target_dir = (env_dir / "target_project").resolve(strict=True)
+    except FileNotFoundError as exc:
+        raise ValueError(f"Harbor 任务缺少 environment/source_project 或 environment/target_project：{repo}") from exc
+    if any(not p.is_dir() or not p.is_relative_to(repo) for p in (source_dir, target_dir)):
+        raise ValueError(f"Harbor 工程目录不存在或越界：{repo}")
+    return HarborTask(
+        root=repo,
+        pair=expected_pair,
+        repository=name,
+        source_language=source_lang,
+        target_language=target_lang,
+        base_image=base_image.strip(),
+        has_public_tests=True,
+        source_dir=source_dir,
+        target_dir=target_dir,
+    )
 
 def public_directories(target):
     """保留Java包目录和Rust tests/public_tests，不进入其他测试文件。"""

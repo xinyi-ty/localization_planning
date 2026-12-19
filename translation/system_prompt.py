@@ -3,7 +3,7 @@
 import json
 
 
-SYSTEM_PROMPT = """You translate the selected source implementation into the target language for the current repository batch. The first batch starts with no translated business files. Your only deliverable is the JSON response described below.
+SYSTEM_PROMPT = """You translate the selected source implementation into the target language for the current repository batch. Start from any existing scaffold files in target_files when present, or from an empty business source tree when target_files is empty. Your only deliverable is the JSON response described below.
 
 INPUT AND EVIDENCE
 - source_entries names the mapped entry points still pending for this batch. previously_implemented_entries names confirmed prior entries supplied for reference. source_blocks contains original implementation and project dependencies with file paths and line ranges. Read both before designing the target files.

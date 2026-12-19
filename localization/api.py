@@ -5,7 +5,7 @@ from pathlib import Path
 
 from .assembly import assemble_tests, iter_assembled_tests
 from .codegraph import CodeGraph, request_scope, symbol_key, symbol_identity
-from .config import language, pair_name, repository, public_directories
+from .config import language, load_harbor_task, pair_name, repository, public_directories
 from .mapping import map_tests
 from .source_extract import extract_source, analyze_source
 from .file_context import check_snapshot
@@ -16,12 +16,21 @@ from .public_test_plan import plan_tests
 class Localization:
     """绑定翻译对和上游客户端，提供规划、组装、映射与源码提取入口。"""
 
-    def __init__(self, config: dict, *, target_directory: str = "target_project") -> None:
+    def __init__(
+        self,
+        config: dict,
+        *,
+        source_directory: str = "environment/source_project",
+        target_directory: str = "environment/target_project",
+        validate_harbor: bool = True,
+    ) -> None:
         self.config = deepcopy(config)
         data = self.config["dataset"]
         # 相对数据集路径以进程启动目录为基准。服务器配置使用绝对路径。
         self.root = Path(data["path"]).expanduser().resolve()
+        self._source_directory = source_directory
         self._target_directory = target_directory
+        self._validate_harbor = validate_harbor
         self.source, self.target = language(data["source_lang"]), language(data["target_lang"])
         self.pair = pair_name(self.source + "_to_" + self.target)
         self.graph = CodeGraph(self.config["codegraph"])
@@ -30,11 +39,15 @@ class Localization:
 
     def _project(self, name: str, *, fresh: bool = False) -> dict:
         if fresh or self._current_project is None or self._current_project['name'] != name:
-            repo = repository(self.root, self.pair, name)
-            source = (repo / 'source_project').resolve(strict=True)
-            target = (repo / self._target_directory).resolve(strict=True)
-            if any(not path.is_dir() or not path.is_relative_to(repo) for path in (source, target)):
-                raise ValueError('工程目录不存在或越界')
+            if self._validate_harbor:
+                task = load_harbor_task(self.root, self.pair, name)
+                repo, source, target = task.root, task.source_dir, task.target_dir
+            else:
+                repo = repository(self.root, self.pair, name)
+                source = (repo / self._source_directory).resolve(strict=True)
+                target = (repo / self._target_directory).resolve(strict=True)
+                if any(not path.is_dir() or not path.is_relative_to(repo) for path in (source, target)):
+                    raise ValueError('工程目录不存在或越界')
             self._current_project = {'name': name, 'repo': repo, 'source_root': source,
                                      'target_root': target, 'analysis': None, 'source_analysis': None}
         return self._current_project

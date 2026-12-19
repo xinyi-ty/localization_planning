@@ -159,16 +159,18 @@ def _rust_results(list_file: Path, log: Path) -> list[tuple[TestIdentity, bool]]
     return results
 
 
-def probe_compilation(language: str, cases: list[dict], project: Path, logs: Path) -> list[str]:
+def probe_compilation(
+    language: str, cases: list[dict], project: Path, logs: Path, *, base_image: str,
+) -> list[str]:
     """只编译或收集本批累计公测，返回可供模型修正的诊断；通过时返回空列表。"""
     script = Path(__file__).resolve().parents[1] / "docker" / "run_tests.sh"
     log = logs / "probe.log"
     case_files = sorted({case["filePath"] for case in cases})
     command = [
-        "docker", "run", "--rm", "--pull", "never",
+        "docker", "run", "--rm", "--pull", "never", "--network", "none",
         "--mount", f"type=bind,source={project},target=/target_project,readonly",
         "--mount", f"type=bind,source={script},target=/run_tests.sh,readonly",
-        "--workdir", "/workspace", "localization-test:latest",
+        "--workdir", "/workspace", base_image,
         "bash", "/run_tests.sh", language, "probe", *case_files,
     ]
     with log.open("w", encoding="utf-8") as stream:
@@ -191,18 +193,20 @@ def run_target_tests(
     project: Path,
     logs: Path,
     graph: CodeGraph,
+    *,
+    base_image: str,
 ) -> dict:
-    """在统一镜像运行本批累计公测，并按原用例身份核对报告。"""
+    """在 Harbor 离线基础镜像运行本批累计公测，并按原用例身份核对报告。"""
     expected = expected_tests(language, cases, original_tests, graph)
     script = Path(__file__).resolve().parents[1] / "docker" / "run_tests.sh"
     log = logs / "tests.log"
     case_files = sorted({case["filePath"] for case in cases})
     command = [
-        "docker", "run", "--rm", "--pull", "never",
+        "docker", "run", "--rm", "--pull", "never", "--network", "none",
         "--mount", f"type=bind,source={project},target=/target_project,readonly",
         "--mount", f"type=bind,source={logs},target=/test_logs",
         "--mount", f"type=bind,source={script},target=/run_tests.sh,readonly",
-        "--workdir", "/workspace", "localization-test:latest",
+        "--workdir", "/workspace", base_image,
         "bash", "/run_tests.sh", language, *case_files,
     ]
     with log.open("w", encoding="utf-8") as stream:

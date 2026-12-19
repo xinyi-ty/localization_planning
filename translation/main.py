@@ -10,12 +10,13 @@ import shutil
 import sys
 
 from localization import Localization
-from localization.config import load_config, pair_name, public_directories, repository
+from localization.config import load_config, load_harbor_task, pair_name, public_directories
 from localization.llm import load_model_settings
 
-from .build_config import infer_rust_library, prepare_target_test_config
+from .build_config import prepare_target_test_config
+from .harbor_verifier import run_harbor_verifier
 from .target_dependencies import find_target_dependencies
-from .target_project import PublishedTranslation, prepare_candidate, publish_project
+from .target_project import PublishedTranslation, prepare_candidate, publish_project, seed_initial_business_files
 from .target_verification import probe_compilation, run_target_tests
 from .translate_batch import translate_batch, translate_repair
 
@@ -121,6 +122,8 @@ def _verify_and_repair_batch(
     target_dependencies: list[dict],
     batch_summary: dict,
     set_phase: Callable[[str], None],
+    *,
+    base_image: str,
 ) -> tuple[dict | None, str | None]:
     """执行编译探测、累计公测与诊断修复循环；中间批复用失败时返回推迟原因。"""
     has_translation = batch_input is not None
@@ -128,7 +131,7 @@ def _verify_and_repair_batch(
     while True:
         if has_translation or repair_round > 0:
             set_phase("编译探测")
-            diagnostics = probe_compilation(locator.target, cumulative_cases, candidate, batch_logs)
+            diagnostics = probe_compilation(locator.target, cumulative_cases, candidate, batch_logs, base_image=base_image)
             if diagnostics and repair_round < MAX_REPAIR_ROUNDS:
                 repair_round += 1
                 set_phase(f"编译诊断修正 {repair_round}")
@@ -144,7 +147,7 @@ def _verify_and_repair_batch(
         try:
             return run_target_tests(
                 locator.target, cumulative_cases, paths.original_tests, candidate,
-                batch_logs, locator.graph,
+                batch_logs, locator.graph, base_image=base_image,
             ), None
         except RuntimeError as exc:
             if not has_translation and number < last_batch:
@@ -184,7 +187,7 @@ def run_repository(config: dict) -> dict:
         repo_name = dataset["repository"]
         pair = pair_name(f"{dataset['source_lang']}_to_{dataset['target_lang']}")
         dataset_root = Path(dataset["path"]).expanduser().resolve()
-        repo = repository(dataset_root, pair, repo_name)
+        task = load_harbor_task(dataset_root, pair, repo_name)
         model = Path(load_model_settings()["model"].strip()).name
         if not model or model == "..":
             raise ValueError("LLM_MODEL缺少可用的模型目录名")
@@ -205,7 +208,7 @@ def run_repository(config: dict) -> dict:
             original_tests=work_repo / target_directory,
             target=work_repo / "target_project",
         )
-        summary.update(repository=repo_name, translation_pair=pair, target_project=str(paths.target))
+        summary.update(repository=repo_name, translation_pair=pair, base_image=task.base_image, target_project=str(paths.target))
 
         # 开启 INFO 级记录以便终端与 localization.log 同步看到定位和模型进度。
         loc_logger = logging.getLogger("localization")
@@ -223,11 +226,15 @@ def run_repository(config: dict) -> dict:
         logger.info("[%s] 开始处理（%s）", repo_name, pair)
         phase = "复制仓库到工作区"
         # 原公测供后续批次核对位置，索引始终在工作区重建。
-        ignore_index = shutil.ignore_patterns(".codegraph")
-        shutil.copytree(repo / "source_project", paths.source, ignore=ignore_index)
-        shutil.copytree(repo / "target_project", paths.original_tests, ignore=ignore_index)
-        locator = Localization({**config, "dataset": {**dataset, "path": str(workspace)}},
-                               target_directory=target_directory)
+        ignore_artifacts = shutil.ignore_patterns(".codegraph", ".git")
+        shutil.copytree(task.source_dir, paths.source, ignore=ignore_artifacts)
+        shutil.copytree(task.target_dir, paths.original_tests, ignore=ignore_artifacts)
+        locator = Localization(
+            {**config, "dataset": {**dataset, "path": str(workspace)}},
+            source_directory="source_project",
+            target_directory=target_directory,
+            validate_harbor=False,
+        )
         assembly = logs / "assembly"
 
         # 2. 确定全仓分批，组装迭代器由批次循环按需推进。
@@ -241,16 +248,12 @@ def run_repository(config: dict) -> dict:
         summary["batches"] = dict.fromkeys(batches, "not_run")
         write_summary(logs / "summary.json", summary)
 
-        rust_library = None
-        if locator.target == "Rust":
-            phase = "确认 Rust 库名"
-            rust_library = infer_rust_library(repo_name, test_roots, project_root=paths.original_tests)
-
         # 3. 按批准备输入、翻译、验收和发布。
         cumulative_cases: list[dict] = []
         pending_cases: list[dict] = []
         last_batch = max(batches)
-        published = PublishedTranslation()
+        initial_files = seed_initial_business_files(paths.original_tests, paths.target, locator.target)
+        published = PublishedTranslation(files=set(initial_files))
         for number, new_cases in batches.items():
             phase = "准备批次日志"
             batch_summary = {"repository": repo_name, "translation_pair": pair, "batch": number}
@@ -294,11 +297,9 @@ def run_repository(config: dict) -> dict:
 
             phase = "准备构建配置"
             build_files = prepare_target_test_config(
-                locator.target, cumulative_cases, candidate, rust_library=rust_library,
+                locator.target, cumulative_cases, candidate, original_tests=paths.original_tests,
             )
             batch_summary["build_config"] = {"files": list(build_files)}
-            if rust_library is not None:
-                batch_summary["build_config"]["rust_library"] = rust_library
             batch_input: dict | None = None
             target_dependencies: list[dict] = []
             if located is not None:
@@ -332,6 +333,7 @@ def run_repository(config: dict) -> dict:
                 locator, paths, repo_name, number, last_batch, cumulative_cases, effective_new_cases,
                 candidate, test_paths, build_files, batch_logs, published,
                 batch_input, target_dependencies, batch_summary, _set_phase,
+                base_image=task.base_image,
             )
             if deferred_reuse is not None:
                 logger.info("[%s] %d/%d 批已推迟（复用前批未通过）", repo_name, number, total_batches)
@@ -359,8 +361,16 @@ def run_repository(config: dict) -> dict:
             if previous.exists():
                 shutil.rmtree(previous)
 
-        # 4. 保留各轮组装产物供排查，写入最终仓库结果。
+        # 4. 全部批次结束后执行 Harbor 私有测试验收（结果不回喂 LLM）。
         number, batch_logs = None, None
+        phase = "Harbor 私测验收"
+        harbor_result = run_harbor_verifier(
+            task, paths.target, logs, business_files=published.files,
+        )
+        summary["harbor_verification"] = harbor_result
+        logger.info("[%s] Harbor 私测验收完成：reward=%s", repo_name, harbor_result["reward"])
+
+        # 5. 保留各轮组装产物供排查，写入最终仓库结果。
         phase = "保存仓库结果"
         summary["status"] = "passed"
         write_summary(logs / "summary.json", summary)
