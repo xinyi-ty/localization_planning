@@ -7,3 +7,6 @@ __pycache__/
 /dataset/
 /translation/output/
 /results/
+/harbor_dataset/
+/harbor/harbor_jobs*/
+/harbor/docker_base/rust/warmup_locks/
