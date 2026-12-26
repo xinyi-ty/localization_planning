@@ -169,7 +169,7 @@ def _docker_run_tests(
     extra_mounts: tuple[str, ...] = (),
     extra_args: tuple[str, ...] = (),
     label: str,
-) -> subprocess.CalledProcessError | None:
+) -> subprocess.CalledProcessError | subprocess.TimeoutExpired | None:
     """在离线 Harbor 基础镜像中执行 run_tests.sh，写入命令日志并返回非零退出异常。"""
     script = Path(__file__).resolve().parents[1] / "docker" / "run_tests.sh"
     command = [
@@ -185,9 +185,9 @@ def _docker_run_tests(
         stream.flush()
         try:
             subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT, timeout=240, check=True)
-        except subprocess.CalledProcessError as exc:
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
             return exc
-        except (OSError, subprocess.TimeoutExpired) as exc:
+        except OSError as exc:
             raise RuntimeError(f"{label}未完成，详见 {log}") from exc
     return None
 
@@ -201,7 +201,12 @@ def probe_compilation(
         language, sorted({case["filePath"] for case in cases}), project, log,
         base_image=base_image, extra_args=("probe",), label="编译探测",
     )
-    return extract_diagnostics(language, log, project=project) if exc is not None else []
+    if exc is None:
+        return []
+    diagnostics = extract_diagnostics(language, log, project=project)
+    if isinstance(exc, subprocess.TimeoutExpired) and not diagnostics:
+        return [f"编译探测超时（{exc.timeout}s），请检查是否存在编译期无限递归或宏展开死循环"]
+    return diagnostics
 
 
 def run_target_tests(
@@ -223,6 +228,12 @@ def run_target_tests(
         extra_mounts=("--mount", f"type=bind,source={logs},target=/test_logs"),
         label="容器公测",
     )
+    if isinstance(exc, subprocess.TimeoutExpired):
+        diagnostics = test_failure_diagnostics(language, log, project=project)
+        timeout_note = f"容器公测执行超时（{exc.timeout}s），可能存在死锁、死循环、阻塞等待或未设置为 daemon 的后台线程未退出"
+        failure = RuntimeError(f"容器公测超时未完成（{exc.timeout}s），详见 {log}")
+        failure.repair_diagnostics = [*diagnostics, timeout_note]
+        raise failure from exc
     if exc is not None:
         failure = RuntimeError(f"容器公测命令失败，退出码 {exc.returncode}，详见 {log}")
         failure.repair_diagnostics = test_failure_diagnostics(language, log, project=project)

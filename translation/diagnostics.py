@@ -10,9 +10,11 @@ DIAGNOSTIC_PATTERNS = {
         re.compile(r"^E\s+\S.*$"),
         re.compile(r"^(?:ImportError|ModuleNotFoundError|AttributeError|TypeError|NameError|SyntaxError)\b.*$"),
         re.compile(r"^\s*File \"[^\"]+\", line \d+.*$"),
+        re.compile(r"^[^\s:]+\.py:\d+:\s+\S.*$"),
     ),
     "Java": (
         re.compile(r"^\[ERROR\].*$"),
+        re.compile(r"^\s+(?:symbol|location|required|found|reason|equality constraints|lower bounds|upper bounds):\s+\S.*$"),
     ),
     "C#": (
         re.compile(r"^.*\berror CS\d+:.*$"),
@@ -39,6 +41,7 @@ TEST_FAILURE_PATTERNS = {
     "C#": (
         re.compile(r"^\s*Failed\s+.*$"),
         re.compile(r"(?:Assert\.|Expected:|Actual:|Exception:)"),
+        re.compile(r"^\s*at\s+.*\bin\s+\S+\.cs:line\s+\d+\s*$"),
     ),
     "C++": (
         re.compile(r"\[\s*FAILED\s*\]"),
@@ -75,6 +78,7 @@ _SRC_EXT = r"(?:java|cs|cpp|cc|cxx|c|h|hpp|hh|hxx|py|rs)"
 _LOCATION_PATTERNS = (
     re.compile(rf"(?P<path>(?:/workspace/|/target_project/)?[^\s:()\"']+\.{_SRC_EXT}):\[(?P<line>\d+)(?:,\d+)?\]"),
     re.compile(rf"(?P<path>(?:/workspace/|/target_project/)?[^\s:()\"']+\.{_SRC_EXT})\((?P<line>\d+)(?:,\d+)?\)"),
+    re.compile(rf"(?P<path>(?:/workspace/|/target_project/)?[^\s:()\"\']+\.{_SRC_EXT}):line\s+(?P<line>\d+)\b"),
     re.compile(rf"(?P<path>(?:/workspace/|/target_project/)?[^\s:()\"']+\.{_SRC_EXT}):(?P<line>\d+)(?::\d+)?\b"),
     re.compile(r'File "(?P<path>(?:/workspace/|/target_project/)?[^"]+\.py)", line (?P<line>\d+)'),
 )

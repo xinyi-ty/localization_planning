@@ -107,7 +107,14 @@ def _apply_single_edit(name: str, content: str, search: str, replace: str) -> st
     if count == 1:
         return content.replace(search, replace, 1)
     if count > 1:
-        raise ReplyFormatError(f"文件 {name!r} 中 search 片段命中 {count} 处，请补充更多上下文行以唯一匹配")
+        hit_lines = []
+        start = 0
+        while (pos := content.find(search, start)) != -1:
+            hit_lines.append(f"第 {content.count(chr(10), 0, pos) + 1} 行")
+            start = pos + len(search)
+        raise ReplyFormatError(
+            f"文件 {name!r} 中 search 片段命中 {count} 处（{'、'.join(hit_lines)}），请补充更多上下文行以唯一匹配"
+        )
 
     # 行尾空白宽容回退：统一换行符后按行比较 rstrip() 连续切片。
     newline = "\r\n" if "\r\n" in content and "\n" not in content.replace("\r\n", "") else "\n"
@@ -124,7 +131,10 @@ def _apply_single_edit(name: str, content: str, search: str, replace: str) -> st
         merged = content_lines[:idx] + replace_lines + content_lines[idx + width:]
         return newline.join(merged)
     if len(hits) > 1:
-        raise ReplyFormatError(f"文件 {name!r} 中 search 片段命中 {len(hits)} 处，请补充更多上下文行以唯一匹配")
+        hit_lines = "、".join(f"第 {idx + 1} 行" for idx in hits)
+        raise ReplyFormatError(
+            f"文件 {name!r} 中 search 片段命中 {len(hits)} 处（{hit_lines}），请补充更多上下文行以唯一匹配"
+        )
     raise ReplyFormatError(f"文件 {name!r} 中未找到匹配的 search 片段，请从 target_files 原文逐字复制 2~3 行上下文")
 
 
