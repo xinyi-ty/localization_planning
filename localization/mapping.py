@@ -80,20 +80,29 @@ def _map_case(
     source_language: str,
     target_language: str,
 ) -> list[dict]:
-    """优先经原测试调用链定位业务入口；无原测试或调用边缺失时启用业务函数直召回。"""
+    """优先经原测试调用链定位业务入口；无原测试、测试未命中或候选全被拒时启用业务函数直召回。"""
+    def direct_business(
+        reason: str, excluded: set[IndexIdentity] | frozenset[IndexIdentity] = frozenset(),
+    ) -> list[dict]:
+        ranked = rank_business(vectors, query_symbols, DIRECT_BUSINESS_LIMIT)
+        candidates = [
+            records[index_identity(row)]['key']
+            for row in ranked
+            if index_identity(row) not in excluded
+        ]
+        if not candidates:
+            return []
+        logger.warning('%s，启用业务函数直召回 batch=%s case=%s candidates=%s',
+                       reason, batch_no, ref, candidates)
+        return verify_candidates(ref, context, candidates, records, source_language, target_language, [])
+
     shortlist = rank_tests(vectors, query_symbols, SOURCE_TEST_LIMIT)
     results = [business_functions(index_identity(test)) for test in shortlist]
     entry_sets = [{index_identity(r['key']) for r in items} for items, _ in results]
     if not any(entry_sets):
         if shortlist:
             logger.warning('原语言测试未定位到候选业务函数 case=%s source_tests=%s', ref, shortlist)
-        ranked = rank_business(vectors, query_symbols, DIRECT_BUSINESS_LIMIT)
-        if not ranked:
-            return []
-        candidates = [records[index_identity(row)]['key'] for row in ranked]
-        logger.warning('原语言测试无业务调用边，启用业务函数直召回 batch=%s case=%s candidates=%s',
-                       batch_no, ref, candidates)
-        return verify_candidates(ref, context, candidates, records, source_language, target_language, [])
+        return direct_business('原语言测试无业务调用边')
 
     # 候选测试导向不同业务入口时，再调用模型复核测试匹配结果。
     matches = shortlist[:1]
@@ -107,10 +116,13 @@ def _map_case(
         evidence.extend(relations)
     if not keys:
         logger.warning('选中的原语言测试没有业务候选 case=%s source_tests=%s', ref, matches)
-        return []
+        return direct_business('选中的原语言测试没有业务候选')
     candidates = [records[key]['key'] for key in sorted(keys)]
     logger.info('映射候选 batch=%s case=%s source_tests=%s candidates=%s', batch_no, ref, matches, candidates)
-    return verify_candidates(ref, context, candidates, records, source_language, target_language, evidence)
+    verified = verify_candidates(ref, context, candidates, records, source_language, target_language, evidence)
+    if verified:
+        return verified
+    return direct_business('原语言测试候选均未通过核验', excluded=keys)
 
 
 def map_tests(

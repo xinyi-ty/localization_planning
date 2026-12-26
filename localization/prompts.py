@@ -29,6 +29,7 @@ Range selection
 - The renderer always adds the lines in constraints.fixed_lines, including complete required_units and confirmed enclosing structure. Select the additional original ranges needed for a complete file. Preserve any remaining declarations, test markers, and closing delimiters.
 - constraints.required_declarations lists the type declarations that the retained public tests instantiate or reference. The renderer already adds their complete original ranges, so never select, split, or trim them.
 - Keep necessary imports (including wildcard imports such as Java import ...*; or Rust use ...::*;) and test entry declarations when a retained case depends on them. Treat ambiguous dependencies conservatively and never turn a comment into active code.
+- Lines marked [OMITTED FUTURE TEST LINES - DO NOT SELECT] (and listed in constraints.excluded_line_ranges) belong to future batches and must not be selected.
 - If validation_error is present, correct the selection using that feedback and return the complete plan for this round.
 
 Output contract

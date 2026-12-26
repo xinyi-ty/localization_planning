@@ -66,6 +66,7 @@ def render_ranges(
             files[name] = originals[name]
             continue
         end = 0
+        file_blocked = (blocked_lines or {}).get(name, set())
         chunks = {n: lines[n - 1] for n in fixed_for_file}
         for span in spans:
             if not isinstance(span, list) or len(span) != 2:
@@ -74,16 +75,19 @@ def render_ranges(
             if type(first) is not int or type(last) is not int or not end < first <= last <= len(lines):
                 raise ValueError(f'{name} 的保留范围越界、重叠或未按原文顺序排列：{first}–{last}')
             end = last
-            chunks.update((n, lines[n - 1]) for n in range(first, last + 1))
+            chunks.update((n, lines[n - 1]) for n in range(first, last + 1) if n not in file_blocked)
+        if not chunks:
+            continue
         if declarations and name in declarations:
             extra, _ = _expand_safe_declarations(originals[name], set(chunks), declarations[name],
-                                                 analysis['language'], (blocked_lines or {}).get(name, set()))
+                                                 analysis['language'], file_blocked)
             chunks.update((n, lines[n - 1]) for n in extra)
         file_imports = analysis.get('imports', {}).get(name, ())
         if analysis['language'] in {'Rust', 'Java', 'C#', 'C++'}:
             candidate = ''.join(chunks[n] for n in sorted(chunks))
             for line_no in _required_import_lines(file_imports, originals[name], candidate, analysis['language']):
-                chunks[line_no] = lines[line_no - 1]
+                if line_no not in file_blocked:
+                    chunks[line_no] = lines[line_no - 1]
         if analysis['language'] == 'Python':
             _restore_python_imports(originals[name], chunks, name, file_imports)
         files[name] = ''.join(chunks[n] for n in sorted(chunks))

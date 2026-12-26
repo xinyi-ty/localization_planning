@@ -95,9 +95,13 @@ def _assemble_round(stage: dict, analysis: dict, graph: CodeGraph, number: int) 
         return files
 
     def rebuild_with_error(
-        _messages: list[dict[str, str]], _response: dict, exc: llm.FeedbackError, _attempt: int,
+        _messages: list[dict[str, str]], response: dict, exc: llm.FeedbackError, _attempt: int,
     ) -> list[dict[str, str]]:
-        updated = {**payload, 'validation_error': '\n'.join([str(exc), *getattr(exc, '__notes__', ())])}
+        updated = {
+            **payload,
+            'previous_selection': str(response.get('content', ''))[:1200],
+            'validation_error': '\n'.join([str(exc), *getattr(exc, '__notes__', ())]),
+        }
         return build_messages(RANGE_ASSEMBLY_PROMPT, updated)
 
     files, _ = llm.request_with_feedback(

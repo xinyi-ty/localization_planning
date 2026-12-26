@@ -85,6 +85,36 @@ def _line_span(row: dict) -> set[int]:
     return set(range(row['startLine'], row['endLine'] + 1))
 
 
+def _line_ranges(lines: set[int]) -> list[list[int]]:
+    ranges: list[list[int]] = []
+    for line in sorted(lines):
+        if ranges and line == ranges[-1][1] + 1:
+            ranges[-1][1] = line
+        else:
+            ranges.append([line, line])
+    return ranges
+
+
+def _format_numbered_source(source: str, blocked: set[int]) -> str:
+    lines = source.splitlines()
+    if not blocked:
+        return '\n'.join(f'{i}: {line}' for i, line in enumerate(lines, 1))
+    rendered: list[str] = []
+    index = 1
+    while index <= len(lines):
+        if index in blocked:
+            end = index
+            while end + 1 <= len(lines) and end + 1 in blocked:
+                end += 1
+            label = str(index) if index == end else f'{index}-{end}'
+            rendered.append(f'{label}: [OMITTED FUTURE TEST LINES - DO NOT SELECT]')
+            index = end + 1
+        else:
+            rendered.append(f'{index}: {lines[index - 1]}')
+            index += 1
+    return '\n'.join(rendered)
+
+
 def _expand_safe_declarations(
     original: str, kept: set[int], candidates: list[dict], language: str, blocked: set[int],
 ) -> tuple[set[int], list[dict]]:
@@ -192,9 +222,12 @@ def prepare_round(
     # 同文件非函数声明统一在 render_ranges 渲染后按实际保留代码补回。
     declaration_candidates = file_declarations(analysis, graph)
     blocked_lines = _future_case_lines(analysis, cases)
-    # 提示词标注行号，模型返回的范围可以定位到原文件。
+    excluded_ranges = {name: _line_ranges(lines) for name, lines in sorted(blocked_lines.items()) if lines}
+    # 提示词标注行号并遮蔽未来用例，模型返回的范围仍定位到原文件。
     for file in files:
-        file['source'] = '\n'.join(f'{i}: {line}' for i, line in enumerate(file['source'].splitlines(), 1))
+        file['source'] = _format_numbered_source(
+            file['source'], blocked_lines.get(file['filePath'], set()),
+        )
     return {
         'context': {'language': analysis['language'], 'cases': cases,
                     'previous_files': deepcopy(previous_files), 'new_cases': batches[batch_no],
@@ -203,6 +236,7 @@ def prepare_round(
                         'required_units': required,
                         'required_declarations': declarations,
                         'fixed_lines': {name: sorted(lines) for name, lines in sorted(fixed.items())},
+                        'excluded_line_ranges': excluded_ranges,
                         'target_layout': list(analysis['snapshot']['roots'])},
         'file_declarations': declaration_candidates,
         'blocked_lines': blocked_lines,
