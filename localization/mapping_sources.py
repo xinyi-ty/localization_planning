@@ -67,7 +67,7 @@ def source_tests(inventory: dict, language: str) -> list[dict]:
         standalone = language == 'C++' and (is_test_file(file) or 'test' in file.stem.lower()) and (
             key['name'].startswith('test_') or key['name'] == 'main'
             and re.search(r'\bassert\s*\(', code_text(record['source'], language)))
-        if standalone or is_test(node, record['source'], key['filePath'], language):
+        if standalone or is_test(node):
             tests.append(record)
     return tests
 

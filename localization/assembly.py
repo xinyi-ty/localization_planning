@@ -8,36 +8,16 @@ import shutil
 import tempfile
 
 from . import llm
-from .assembly_constraints import file_declarations, prepare_round
-from .assembly_render import _python_references, _required_import_lines, render_ranges
+from .assembly_constraints import prepare_round
+from .assembly_render import render_ranges
 from .codegraph import CodeGraph, GraphError, request_scope
 from .file_context import SourceText, check_snapshot, prompt_files, snapshot_roots
 from .prompts import RANGE_ASSEMBLY_PROMPT, build_messages
-from .public_test_analysis import analyze_tests, binding_name, import_bindings, test_label, unit_identity
+from .public_test_analysis import analyze_tests, test_label, unit_identity
 from .public_test_plan import finalize_batches
 
 
 logger = logging.getLogger(__name__)
-
-
-def source_items(text, language):
-    """导入按原绑定核验，其他非空行按原文顺序核验。"""
-    items = []
-    for line in text.splitlines(keepends=True):
-        parts = import_bindings(line) if language == 'Python' else None
-        if parts:
-            indent, prefix, bindings, _ = parts
-            items.extend(('import', indent, prefix, binding) for binding in bindings)
-        elif line.strip() and line.strip() != 'pass':
-            items.append(('source', line.rstrip()))
-    return items
-
-def _future_bindings(file_imports: list[dict] | tuple[dict, ...]) -> list[tuple]:
-    return [
-        (entry['source'].strip(), tuple((b['importedName'], b['localName']) for b in entry['bindings']))
-        for entry in file_imports
-        if entry['moduleSpecifier'] == '__future__'
-    ]
 
 
 def _validate_files(
@@ -45,10 +25,6 @@ def _validate_files(
 ) -> None:
     """通过隔离的上游索引检查用例，按原文核对已识别的定义。"""
     originals = {name: row for name, row in analysis['files'].items() if 'source' in row}
-    if not isinstance(files, dict) or not files or not files.keys() <= originals.keys():
-        raise ValueError('组装文件为空或包含未知路径')
-    if any(not isinstance(text, str) for text in files.values()):
-        raise ValueError('组装文件须为完整源码字符串')
     # 校验始终使用新目录，避免同步覆盖原公测索引或使用上一轮节点缓存。
     with tempfile.TemporaryDirectory(prefix='localization-check-') as temporary:
         target = Path(temporary) / 'target_project'
@@ -94,31 +70,6 @@ def _validate_files(
                              if unit['kind'] != 'test')
     if actual_helpers - original_helpers:
         raise ValueError('组装改变了辅助定义的原始实现')
-    for name, text in files.items():
-        original = originals[name]['source']
-        allowed = iter(source_items(original, constraints['language']))
-        for item in source_items(text, constraints['language']):
-            if not any(candidate == item for candidate in allowed):
-                raise ValueError('组装新增或重排了原文件之外的代码或导入绑定：' + name)
-        original_imports = analysis.get('imports', {}).get(name, ())
-        if constraints['language'] in {'Rust', 'Java', 'C#', 'C++'}:
-            original_lines = original.splitlines()
-            candidate_lines = set(text.splitlines())
-            imports = _required_import_lines(original_imports, original, text, constraints['language'])
-            missing = [f'{i}: {original_lines[i - 1].strip()}'
-                       for i in sorted(imports) if original_lines[i - 1] not in candidate_lines]
-            if missing:
-                raise ValueError(f"组装删除了保留代码仍引用的导入：{name} {', '.join(missing)}")
-        if constraints['language'] == 'Python':
-            retained = _python_references(text, name)
-            before = Counter(item for item in source_items(original, 'Python') if item[0] == 'import')
-            after = Counter(item for item in source_items(text, 'Python') if item[0] == 'import')
-            missing = sorted(binding_name(item[-1]) for item in before - after if binding_name(item[-1]) in retained)
-            if missing:
-                raise ValueError(f'组装删除了保留代码仍引用的导入：{name} {missing}')
-            observed_imports = observed.get('imports', {}).get(name, ())
-            if _future_bindings(original_imports) != _future_bindings(observed_imports):
-                raise ValueError('组装删除或改变了原有编译指令：' + name)
 
 
 def _assemble_round(stage: dict, analysis: dict, graph: CodeGraph, number: int) -> dict[str, str]:

@@ -183,30 +183,15 @@ def prepare_round(
     for unit in required:
         fixed[unit['filePath']].update(_line_span(unit))
     for declaration in declarations:
-        span = _line_span(declaration)
-        fixed[declaration['filePath']].update(span)
-        for row in analysis['cases']:
-            unit = row['unit']
-            if (row['case'] not in cases and unit['filePath'] == declaration['filePath']
-                    and span & _line_span(unit)):
-                raise ValueError(f"必保的类型声明 {declaration['qualifiedName']} 与后批用例重叠：{row['case']}")
+        fixed[declaration['filePath']].update(_line_span(declaration))
     for row in analysis['cases']:
         unit = row['unit']
         if row['case'] not in cases and fixed.get(unit['filePath'], set()) & _line_span(unit):
             raise ValueError(f"必保范围与后批用例重叠：{row['case']}")
 
-    # 上游 getCallees 不感知同文件嵌套类型的静态调用，按引用补回并登记为必保声明。
+    # 同文件非函数声明统一在 render_ranges 渲染后按实际保留代码补回。
     declaration_candidates = file_declarations(analysis, graph)
     blocked_lines = _future_case_lines(analysis, cases)
-    for name in sorted(declaration_candidates):
-        original = analysis['files'][name]['source']
-        extra, matched = _expand_safe_declarations(
-            original, fixed.get(name, set()), declaration_candidates[name],
-            analysis['language'], blocked_lines.get(name, set()),
-        )
-        if extra:
-            declarations.extend(matched)
-            fixed[name].update(extra)
     # 提示词标注行号，模型返回的范围可以定位到原文件。
     for file in files:
         file['source'] = '\n'.join(f'{i}: {line}' for i, line in enumerate(file['source'].splitlines(), 1))

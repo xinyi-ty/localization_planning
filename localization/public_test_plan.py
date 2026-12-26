@@ -54,8 +54,6 @@ def parse_plan_reply(response: dict) -> dict[int | str, list[int]]:
     if not batches:
         raise llm.ReplyFormatError('分批回复须包含至少一批')
     for batch, numbers in batches.items():
-        if type(batch) is not int and not (isinstance(batch, str) and batch.isascii() and batch.isdecimal()):
-            raise llm.ReplyFormatError(f'批次键须为十进制编号：{batch!r}')
         if not isinstance(numbers, list) or not numbers or any(type(number) is not int for number in numbers):
             raise llm.ReplyFormatError(f'第 {batch} 批须为非空用例编号列表，编号须为整数')
     return batches

@@ -1,16 +1,13 @@
 """识别公测用例和源码范围，按需查询辅助代码的调用关系。"""
 from collections import defaultdict
 from collections.abc import Iterable
-import logging
 import os
 from pathlib import Path
-import re
 
-from .codegraph import CodeGraph, GraphError, SymbolIdentity, index_key, rebase_key, symbol_identity, symbol_key
+from .codegraph import CodeGraph, SymbolIdentity, index_key, rebase_key, symbol_identity, symbol_key
 from .config import SDK_LANGUAGES, public_directories, language as normalize_language
 from .file_context import SourceText, create_snapshot, check_snapshot, snapshot_roots
 
-logger = logging.getLogger(__name__)
 
 # 实例化与引用关系指向类型声明，这些声明不在 getAllFunctions 返回的函数单元中。
 DECLARATION_RELATIONS = ('instantiates', 'references')
@@ -34,26 +31,10 @@ def unit_identity(unit):
     return unit['filePath'], unit['startByte'], unit['endByte']
 
 
-def is_test(node, source, file, language):
+def is_test(node):
     """按上游 testIdentity 识别测试用例。"""
     identity = node.get('testIdentity')
     return isinstance(identity, dict) and identity.get('role') == 'case'
-
-
-def import_bindings(line):
-    """只接受可按绑定逐项核对的单行导入，复杂写法沿用完整原行。"""
-    match = re.fullmatch(r'(\s*)(from\s+[\w.]+\s+import|import)\s+([^#;\n]+?)(\r?\n)?', line)
-    if not match:
-        return None
-    bindings = [part.strip() for part in match[3].split(',')]
-    if not all(re.fullmatch(r'[A-Za-z_]\w*(?:\.\w+)*(?:\s+as\s+[A-Za-z_]\w*)?', b) for b in bindings):
-        return None
-    return match[1], match[2], bindings, match[4] or ''
-
-
-def binding_name(binding):
-    parts = binding.split()
-    return parts[-1] if len(parts) == 3 else binding.split('.')[0]
 
 
 def _collect_test_nodes(directories, root, files, language, graph):
@@ -85,7 +66,7 @@ def _collect_test_nodes(directories, root, files, language, graph):
             start = len(''.join(lines[:first]).encode(files[file]['encoding']))
             end = len(''.join(lines[:last]).encode(files[file]['encoding']))
             text = ''.join(lines[first:last])
-            test = is_test(node, text, file, language)
+            test = is_test(node)
             unit = {'filePath': file, 'startByte': start, 'endByte': end,
                     'startLine': first + 1, 'endLine': last, 'source': text,
                     'kind': 'test' if test else 'helper', 'name': node['name'],
@@ -97,12 +78,9 @@ def _collect_test_nodes(directories, root, files, language, graph):
                 ref = rebase_key(node, directory, root)
                 container = located.get('container')
                 scope = ''
-                owner_range = None
                 if container:
                     parent = graph.content(directory, node=container)['node']
                     scope = parent.get('qualifiedName', container['name'])
-                    if language in {'Python', 'Java', 'C#'} and parent['filePath'] == node['filePath']:
-                        owner_range = (parent['startLine'], parent['endLine'])
                 containers = []
                 for item in located['containers']:
                     if item['filePath'] != node['filePath']:
@@ -125,7 +103,7 @@ def _collect_test_nodes(directories, root, files, language, graph):
                                 'endLine': fspan['endLine'],
                             })
                 rows.append({'case': ref, 'unit': unit_reference(unit), 'container': scope,
-                             'owner_range': owner_range, 'containers': containers,
+                             'containers': containers,
                              'fixture_spans': fixture_spans, 'testIdentity': node.get('testIdentity')})
     if not rows:
         raise ValueError('上游索引和测试标记未识别到公测用例')
@@ -259,13 +237,7 @@ def _declaration_scopes(
             # 外部类型和已是函数单元的目标无需按声明保留。
             if file not in sources or (file, key['name'], key['startLine']) in indexed:
                 continue
-            try:
-                content = graph.content(directory, node=index_key(item))
-            except GraphError as exc:
-                # 上游白名单未覆盖的节点种类（如 enum、trait）无法按key读取，跳过而不中断组装。
-                logger.warning('跳过无法读取的类型声明 %s（%s:%s）：%s',
-                               key['name'], file, key['startLine'], exc)
-                continue
+            content = graph.content(directory, node=index_key(item))
             prefix = directory.relative_to(root)
             node = content['node']
             for span in content['spans']:

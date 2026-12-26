@@ -10,3 +10,5 @@ __pycache__/
 /harbor_dataset/
 /harbor/harbor_jobs*/
 /harbor/docker_base/rust/warmup_locks/
+/瘦身审计清单.md
+/上游问题记录.md

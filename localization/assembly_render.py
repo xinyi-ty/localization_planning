@@ -6,16 +6,41 @@ import symtable
 
 from .assembly_constraints import _expand_safe_declarations
 from .file_context import code_text
-from .public_test_analysis import binding_name, import_bindings
 
 
 logger = logging.getLogger(__name__)
 
 
-def _import_line(line: str, parts: tuple, bindings: set[str]) -> str:
-    indent, prefix, original, ending = parts
-    kept = [binding for binding in original if binding in bindings]
-    return line if kept == original else indent + prefix + ' ' + ', '.join(kept) + ending
+def _python_binding_local(entry: dict, binding: dict, lines: list[str]) -> str:
+    """修正上游对无别名 `import pkg.sub` 返回末段 `sub` 而非顶层包名 `pkg` 的差异。"""
+    first_line = lines[entry['startLine'] - 1].lstrip()
+    imported, local = binding['importedName'], binding['localName']
+    if (not first_line.startswith('from ')
+            and '.' in imported
+            and local == imported.split('.')[-1]
+            and f' as {local}' not in entry.get('source', '')):
+        return imported.split('.')[0]
+    return local
+
+
+def _render_python_import(entry: dict, lines: list[str], needed: list[dict]) -> str:
+    """根据上游 getFileImports 结构化字段重构单行合法 Python 导入。"""
+    first_line = lines[entry['startLine'] - 1]
+    ending = '\r\n' if first_line.endswith('\r\n') else ('\n' if first_line.endswith('\n') else '')
+    if first_line.lstrip().startswith('from '):
+        items = [
+            b['importedName'] if b['importedName'] == b['localName'] else f"{b['importedName']} as {b['localName']}"
+            for b in needed
+        ]
+        return f"from {entry['moduleSpecifier']} import {', '.join(items)}{ending}"
+    items = [
+        b['importedName']
+        if _python_binding_local(entry, b, lines) == b['importedName'].split('.')[0]
+        and f" as {b['localName']}" not in entry.get('source', '')
+        else f"{b['importedName']} as {b['localName']}"
+        for b in needed
+    ]
+    return f"import {', '.join(items)}{ending}"
 
 
 def render_ranges(
@@ -60,19 +85,7 @@ def render_ranges(
             for line_no in _required_import_lines(file_imports, originals[name], candidate, analysis['language']):
                 chunks[line_no] = lines[line_no - 1]
         if analysis['language'] == 'Python':
-            try:
-                _restore_python_imports(originals[name], chunks, name, file_imports)
-            except IndentationError as exc:
-                if exc.lineno and 1 <= exc.lineno <= len(chunks):
-                    original_line = sorted(chunks)[exc.lineno - 1]
-                    for row in analysis.get('cases', ()):
-                        unit = row['unit']
-                        if (unit['filePath'] == name and unit['startLine'] <= original_line <= unit['endLine']
-                                and row.get('owner_range')):
-                            exc.add_note(f"{name}:{original_line} 用例 {row['case']['name']} 的所属类 "
-                                         f"{row['container']} 声明在原文第 {row['owner_range'][0]} 行")
-                            break
-                raise
+            _restore_python_imports(originals[name], chunks, name, file_imports)
         files[name] = ''.join(chunks[n] for n in sorted(chunks))
     return files
 
@@ -118,37 +131,56 @@ def _python_references(text, name):
 def _restore_python_imports(
     source: str, chunks: dict[int, str], file: str, file_imports: list[dict] | tuple[dict, ...],
 ) -> None:
-    """利用上游 getFileImports 结构化绑定按原位补回或裁剪顶层单行导入。"""
+    """统一基于上游 getFileImports 保留 __future__，并对单行/多行顶层导入按引用裁剪或重构补回。"""
+    lines = source.splitlines(keepends=True)
+    imports, other_imports = [], []
+    for entry in file_imports:
+        span = range(entry['startLine'], entry['endLine'] + 1)
+        if entry['moduleSpecifier'] == '__future__':
+            for n in span:
+                chunks[n] = lines[n - 1]
+            continue
+        first_line = lines[entry['startLine'] - 1]
+        if (first_line.lstrip() == first_line
+                and entry['bindings']
+                and not any(binding['isWildcard'] for binding in entry['bindings'])):
+            in_chunks = any(n in chunks for n in span)
+            all_in_chunks = all(n in chunks for n in span)
+            # 先移除残缺多行导入，避免 symtable 解析半块括号时抛 IndentationError/SyntaxError。
+            if in_chunks and not all_in_chunks:
+                for n in span:
+                    chunks.pop(n, None)
+            imports.append((entry, in_chunks, all_in_chunks))
+        else:
+            other_imports.append(entry)
+
     candidate = ''.join(chunks[n] for n in sorted(chunks))
     references = _python_references(candidate, file)
-    lines = source.splitlines(keepends=True)
-    imports, ambiguous = {}, set()
     scope = symtable.symtable(source, file, 'exec')
-    for entry in file_imports:
-        if entry['moduleSpecifier'] == '__future__':
-            continue
-        line = entry['startLine']
-        text = lines[line - 1]
-        if (line == entry['endLine'] and text.lstrip() == text
-                and not any(binding['isWildcard'] for binding in entry['bindings'])
-                and (parts := import_bindings(text))):
-            imports[line] = parts
-            continue
-        # 复杂、多行、条件或通配导入交由模型与原位快照控制。
+    ambiguous = set()
+    for entry in other_imports:
         if any(binding['isWildcard'] for binding in entry['bindings']):
             ambiguous.update(references)
         else:
-            ambiguous.update(binding['localName'] for binding in entry['bindings'])
+            ambiguous.update(_python_binding_local(entry, b, lines) for b in entry['bindings'])
     references.difference_update(ambiguous)
-    occurrences = Counter(binding_name(binding) for parts in imports.values() for binding in parts[2])
+
+    occurrences = Counter(
+        _python_binding_local(entry, b, lines)
+        for entry, _, _ in imports
+        for b in entry['bindings']
+    )
     available = {name for name in references if occurrences[name] == 1 and not scope.lookup(name).is_assigned()}
-    for line, parts in imports.items():
-        needed = {binding for binding in parts[2] if binding_name(binding) in available}
-        if line in chunks:
-            if any(occurrences[binding_name(binding)] == 1 for binding in parts[2]):
+    for entry, in_chunks, all_in_chunks in imports:
+        span = range(entry['startLine'], entry['endLine'] + 1)
+        needed = [b for b in entry['bindings'] if _python_binding_local(entry, b, lines) in available]
+        if in_chunks:
+            if any(occurrences[_python_binding_local(entry, b, lines)] == 1 for b in entry['bindings']):
+                if len(needed) == len(entry['bindings']) and all_in_chunks:
+                    continue
+                for n in span:
+                    chunks.pop(n, None)
                 if needed:
-                    chunks[line] = _import_line(lines[line - 1], parts, needed)
-                else:
-                    del chunks[line]
+                    chunks[entry['startLine']] = _render_python_import(entry, lines, needed)
         elif needed:
-            chunks[line] = _import_line(lines[line - 1], parts, needed)
+            chunks[entry['startLine']] = _render_python_import(entry, lines, needed)
