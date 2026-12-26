@@ -11,15 +11,12 @@ from typing import TYPE_CHECKING
 import torch
 
 from .codegraph import CodeGraph, IndexIdentity, index_identity, symbol_identity, symbol_key
-from .file_context import check_snapshot
 from .mapping_retrieval import (
-    DIRECT_BUSINESS_LIMIT, SOURCE_TEST_LIMIT, AutoModel, AutoTokenizer, JinaEmbeddings,
-    _CandidateRetriever, _business_symbol_tokens, _extract_symbol_tokens, _query_symbols,
+    DIRECT_BUSINESS_LIMIT, SOURCE_TEST_LIMIT, JinaEmbeddings,
+    _business_symbol_tokens, _extract_symbol_tokens, _query_symbols,
     _rank_with_symbol_bonus,
 )
-from .mapping_review import (
-    _fallback_candidates, review_numbers, verify_candidates, verify_source_tests,
-)
+from .mapping_review import verify_candidates, verify_source_tests
 from .mapping_sources import is_test_file, source_business_calls, source_tests
 from .public_test_analysis import (
     reference_identity, required_units, test_label, unit_evidence, unit_identity,
@@ -76,30 +73,27 @@ def _map_case(
     context: str,
     vectors: torch.Tensor,
     query_symbols: set[str],
-    test_retriever: _CandidateRetriever,
-    business_retriever: _CandidateRetriever,
+    rank_tests: Callable[[torch.Tensor, set[str], int], list[dict]],
+    rank_business: Callable[[torch.Tensor, set[str], int], list[dict]],
     records: dict[IndexIdentity, dict],
     business_functions: Callable[[IndexIdentity], tuple[list[dict], list[dict]]],
     source_language: str,
     target_language: str,
 ) -> list[dict]:
     """优先经原测试调用链定位业务入口；无原测试或调用边缺失时启用业务函数直召回。"""
-    shortlist = test_retriever.rank(vectors, query_symbols, limit=SOURCE_TEST_LIMIT)
+    shortlist = rank_tests(vectors, query_symbols, SOURCE_TEST_LIMIT)
     results = [business_functions(index_identity(test)) for test in shortlist]
     entry_sets = [{index_identity(r['key']) for r in items} for items, _ in results]
     if not any(entry_sets):
         if shortlist:
             logger.warning('原语言测试未定位到候选业务函数 case=%s source_tests=%s', ref, shortlist)
-        ranked = business_retriever.rank(vectors, query_symbols, limit=DIRECT_BUSINESS_LIMIT)
+        ranked = rank_business(vectors, query_symbols, DIRECT_BUSINESS_LIMIT)
         if not ranked:
             return []
         candidates = [records[index_identity(row)]['key'] for row in ranked]
         logger.warning('原语言测试无业务调用边，启用业务函数直召回 batch=%s case=%s candidates=%s',
                        batch_no, ref, candidates)
-        confirmed = verify_candidates(ref, context, candidates, records, source_language, target_language, [])
-        return confirmed or _fallback_candidates(
-            ranked, candidates, context, stage='业务函数直召回', case=ref, allow_direct_hits=True,
-        )
+        return verify_candidates(ref, context, candidates, records, source_language, target_language, [])
 
     # 候选测试导向不同业务入口时，再调用模型复核测试匹配结果。
     matches = shortlist[:1]
@@ -130,7 +124,7 @@ def map_tests(
     cases = {reference_identity(row['case']): row for row in analysis['cases']}
 
     inventory = service._source_analysis(project)
-    originals = source_tests(inventory, service.source)
+    originals = source_tests(inventory)
     records = {index_identity(record['key']): record for record in inventory['functions']}
     test_files = {record['key']['filePath'] for record in originals}
     business_pool = [
@@ -146,15 +140,14 @@ def map_tests(
     if not originals:
         logger.warning('映射未识别到原语言测试，启用业务函数直召回 root=%s', inventory['root'])
     root = Path(inventory['root'])
-    symbols_cache: dict[str, list[dict]] = {}
 
     @cache
     def business_functions(key: IndexIdentity) -> tuple[list[dict], list[dict]]:
         return source_business_calls(
-            records[key], service.graph, root, service.source, records, test_files, symbols_cache,
+            records[key], service.graph, root, service.source, records, test_files,
         )
 
-    # 存在有业务入口的原测试时过滤空候选，避免挤占向量召回名额；全为空时保留原清单以维持完整快照核验。
+    # 存在有业务入口的原测试时过滤空候选，避免挤占向量召回名额。
     with_entries = [record for record in originals if business_functions(index_identity(record['key']))[0]]
     usable = with_entries or originals
 
@@ -162,19 +155,29 @@ def map_tests(
         settings = service.config['mapping']
         service._embedding_model = JinaEmbeddings(settings['model_path'], settings=settings)
     encoder = service._embedding_model
-    entry_symbols = {
+
+    def make_ranker(pool: list[dict], symbol_map: dict[int, set[str]]):
+        documents = None
+        def rank(query_vectors: torch.Tensor, query_symbols: set[str], limit: int) -> list[dict]:
+            nonlocal documents
+            if not pool:
+                return []
+            if documents is None:
+                documents = encoder.encode([r['source'] for r in pool], query=False)
+            return _rank_with_symbol_bonus(
+                query_vectors, documents, pool, query_symbols, symbol_map, limit=limit,
+            )
+        return rank
+
+    rank_tests = make_ranker(usable, {
         index: _extract_symbol_tokens(
             entry['key']['name'] for entry in business_functions(index_identity(record['key']))[0]
         )
         for index, record in enumerate(usable)
-    }
-    test_retriever = _CandidateRetriever(encoder, usable, entry_symbols)
-    business_retriever = _CandidateRetriever(
-        encoder, business_pool, {index: _business_symbol_tokens(record) for index, record in enumerate(business_pool)},
+    })
+    rank_business = make_ranker(
+        business_pool, {index: _business_symbol_tokens(record) for index, record in enumerate(business_pool)},
     )
-    if not test_retriever.is_empty:
-        # 提前编码原测试语料，保持原有编码顺序 [False, True]。
-        test_retriever._documents = encoder.encode([record['source'] for record in usable], query=False)
     queries = [test_context(analysis, cases[identity], service.graph) for identity in identities]
     encoded_queries = encoder.encode(queries, query=True)
     query_indices = {identity: index for index, identity in enumerate(identities)}
@@ -190,7 +193,7 @@ def map_tests(
             ]
             matches = _map_case(
                 batch_no, ref, queries[index], vectors, _query_symbols(queries[index]),
-                test_retriever, business_retriever, records, business_functions,
+                rank_tests, rank_business, records, business_functions,
                 service.source, service.target,
             )
             selected.update((index_identity(key), key) for key in matches)
@@ -200,6 +203,4 @@ def map_tests(
                 raise ValueError(f'业务入口的三元定位键无法区分同名节点：{symbol_key(key)}')
             unique_keys.setdefault(symbol_identity(key), symbol_key(key))
         mapped[batch_no] = list(unique_keys.values())
-    check_snapshot(analysis['snapshot'])
-    check_snapshot(inventory['snapshot'])
     return mapped

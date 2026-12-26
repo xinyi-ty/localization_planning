@@ -27,21 +27,13 @@ def _resolution_targets(resolution: dict) -> list[str]:
 def collect_file_dependencies(
     spans: list[dict],
     unit_name: str,
-    language: str,
-    nodes: list[dict],
-    identifiers: set[str],
-    function_references: set[str],
     *,
-    owning_unit: Callable[[dict], dict],
-    dependency_files: Callable[[str], set[str]],
     file_imports: Callable[[str], list[dict]],
-) -> tuple[dict, dict, list[dict]]:
-    """结合上游 getDependencies 与 getFileImports 收集跨文件依赖和导入行。"""
-    candidates, dependency_ranges, external = {}, {}, []
+) -> tuple[dict, list[dict]]:
+    """结合上游 getFileImports 收集跨文件导入行和外部依赖。"""
+    dependency_ranges, external = {}, []
     for span in spans:
         file = span['filePath']
-        files = set(dependency_files(file))
-        files.add(file)
         for entry in file_imports(file):
             dependency_ranges[(file, entry['startLine'], entry['endLine'])] = {
                 'filePath': file,
@@ -49,26 +41,9 @@ def collect_file_dependencies(
                 'startLine': entry['startLine'],
                 'endLine': entry['endLine'],
             }
-            resolution = entry['resolution']
-            if resolution['kind'] == 'project':
-                files.update(_resolution_targets(resolution))
-            elif resolution['kind'] == 'external':
+            if entry['resolution']['kind'] == 'external':
                 external.append(_external_entry(file, entry))
-
-        matches_by_name = defaultdict(dict)
-        for node in nodes:
-            if node['filePath'] not in files:
-                continue
-            target = owning_unit(node)
-            # 类成员调用必须关联其所属类型；独立函数按实际引用名称筛选。
-            same_unit = index_identity(target) == index_identity(node)
-            if ((not same_unit and target['name'] in identifiers)
-                    or (same_unit and node['name'] in function_references)):
-                matches_by_name[target['name']][index_identity(target)] = target
-        for matches in matches_by_name.values():
-            if len(matches) == 1:
-                candidates.update(matches)
-    return candidates, dependency_ranges, external
+    return dependency_ranges, external
 
 
 def _python_references(text: str) -> set[str]:

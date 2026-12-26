@@ -14,7 +14,6 @@ from .prompts import (
 
 logger = logging.getLogger(__name__)
 EVIDENCE_LINE_LIMIT = 3
-DIRECT_FALLBACK_LIMIT = 3
 
 
 def _direct_call_evidence(context: str, candidates: list[dict]) -> list[list[dict]]:
@@ -38,8 +37,6 @@ def _direct_call_evidence(context: str, candidates: list[dict]) -> list[list[dic
     return evidence
 
 
-SOURCE_TEST_FALLBACK_MIN_SCORE = 0.5
-
 
 def _review_with_reconfirm(
     review_prompt: str,
@@ -60,36 +57,6 @@ def _review_with_reconfirm(
             reconfirm_prompt, payload, count, f'{stage}二次核验', case,
         )
     return selected
-
-
-def _fallback_candidates(
-    ranked: list[dict],
-    candidates: list[dict],
-    context: str,
-    *,
-    stage: str,
-    case,
-    allow_direct_hits: bool,
-    min_score: float = SOURCE_TEST_FALLBACK_MIN_SCORE,
-) -> list[dict]:
-    """核验未确认时的确定性保底：按需优先同名调用命中，否则按最高相似度阈值保底 Top-1。"""
-    if not ranked or not candidates:
-        return []
-    if allow_direct_hits:
-        direct_hits = [
-            candidate for candidate, hits in zip(candidates, _direct_call_evidence(context, candidates))
-            if hits
-        ]
-        if direct_hits:
-            picked = direct_hits[:DIRECT_FALLBACK_LIMIT]
-            logger.warning('%s核验未确认，按同名调用证据保底 case=%s picked=%s', stage, case, picked)
-            return picked
-    top_score = float(ranked[0].get('score', 0.0))
-    if top_score >= min_score:
-        logger.warning('%s核验未确认，按最高分 %.3f 兜底采用 Top-1 case=%s candidate=%s',
-                       stage, top_score, case, symbol_key(candidates[0]))
-        return [candidates[0]]
-    return []
 
 
 def verify_candidates(case, context, candidates, records, source_language, target_language, evidence):
@@ -121,7 +88,7 @@ def verify_candidates(case, context, candidates, records, source_language, targe
 
 
 def verify_source_tests(case, context, shortlist, results, records, source_language, target_language):
-    """核验召回的原语言测试；首次为空时逐条复核，仍为空且高分时兜底采用 Top-1。"""
+    """核验召回的原语言测试；首次为空时逐条复核，仍为空则返回空列表。"""
     payload = {'source_language': source_language, 'target_language': target_language,
                'case': case, 'test_context': context, 'source_tests': [
                    {'number': i, 'key': symbol_key(test), 'source': records[index_identity(test)]['source'],
@@ -131,10 +98,6 @@ def verify_source_tests(case, context, shortlist, results, records, source_langu
     selected = _review_with_reconfirm(
         SOURCE_TEST_REVIEW_PROMPT, SOURCE_TEST_RECONFIRM_PROMPT, payload, len(shortlist), '原测试', case,
     )
-    if not selected:
-        return _fallback_candidates(
-            shortlist, shortlist, context, stage='原测试二次', case=case, allow_direct_hits=False,
-        )
     return [shortlist[i - 1] for i in selected]
 
 

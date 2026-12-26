@@ -8,8 +8,6 @@ import torch
 from torch.nn import functional as F
 from transformers import AutoModel, AutoTokenizer
 
-from .config import load_config
-
 
 logger = logging.getLogger(__name__)
 CHUNK_OVERLAP = 256
@@ -29,10 +27,7 @@ COMMON_SYMBOLS = {
 class JinaEmbeddings:
     """一个实例加载一次权重，逐块编码以控制8GB显卡上的显存使用。"""
 
-    def __init__(self, model_path: str | Path, *, settings: dict | None = None) -> None:
-        settings = settings or {}
-        if not {'query_prompt', 'document_prompt', 'max_length'} <= settings.keys():
-            settings = {**load_config()['mapping'], **settings}
+    def __init__(self, model_path: str | Path, *, settings: dict) -> None:
         self.query_prompt = settings['query_prompt']
         self.document_prompt = settings['document_prompt']
         self.max_length = settings['max_length']
@@ -123,25 +118,3 @@ def _business_symbol_tokens(record: dict) -> set[str]:
     parts = re.split(r'::|\.', qualified) if qualified else []
     return _extract_symbol_tokens([record['key']['name'], *parts])
 
-
-class _CandidateRetriever:
-    """按需懒编码候选源码并执行向量+符号加权检索。"""
-
-    def __init__(self, encoder: JinaEmbeddings, pool: list[dict], symbol_map: dict[int, set[str]]) -> None:
-        self._encoder = encoder
-        self._pool = pool
-        self._symbol_map = symbol_map
-        self._documents: dict | None = None
-
-    @property
-    def is_empty(self) -> bool:
-        return not self._pool
-
-    def rank(self, query_vectors: torch.Tensor, query_symbols: set[str], *, limit: int) -> list[dict]:
-        if not self._pool:
-            return []
-        if self._documents is None:
-            self._documents = self._encoder.encode([r['source'] for r in self._pool], query=False)
-        return _rank_with_symbol_bonus(
-            query_vectors, self._documents, self._pool, query_symbols, self._symbol_map, limit=limit,
-        )

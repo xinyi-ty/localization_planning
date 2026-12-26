@@ -139,12 +139,7 @@ class CodeGraph:
             raise GraphError("GRAPH_INDEX_ERROR", "CodeGraph索引未完整完成")
 
     def function_keys(self, root):
-        rows = self.call("getAllFunctions", root)
-        if not isinstance(rows, list):
-            raise GraphError("GRAPH_PROTOCOL_ERROR", "函数清单须为数组")
-        for row in rows:
-            index_key(row)
-        return rows
+        return self.call("getAllFunctions", root)
 
     def functions(self, root):
         """查出函数的原生范围，并保留上游附带的消歧键和测试身份。"""
@@ -152,8 +147,6 @@ class CodeGraph:
         for row in self.function_keys(root):
             result = self.content(root, node=row)
             node = result['node']
-            if 'id' not in node:
-                raise GraphError('GRAPH_PROTOCOL_ERROR', '函数节点缺少原生ID')
             if 'testIdentity' in result:
                 node['testIdentity'] = result['testIdentity']
             node['spans'] = result['spans']
@@ -162,13 +155,6 @@ class CodeGraph:
 
     def callees(self, root, node):
         result = self.call("getCallees", root, key=index_key(node))
-        if not isinstance(result, dict) or any(
-                not isinstance(result.get(field), list)
-                for field in ('functions', 'decorators', 'instantiates', 'references', 'edges')):
-            raise GraphError('GRAPH_PROTOCOL_ERROR', '调用结果缺少关系数组')
-        if any(not isinstance(edge, dict) or not {'kind', 'source', 'target'} <= edge.keys()
-               for edge in result['edges']):
-            raise GraphError('GRAPH_PROTOCOL_ERROR', '调用结果包含无效关系边')
         edges = [edge for edge in result['edges']
                  if (edge.get('metadata') or {}).get('synthesizedBy') != 'interface-impl']
         if len(edges) != len(result['edges']):
@@ -180,63 +166,22 @@ class CodeGraph:
         return result
 
     def type_context(self, root, node):
-        result = self.call("getTypeContext", root, key=index_key(node))
-        if not isinstance(result, dict) or any(
-                not isinstance(result.get(field), list)
-                for field in ('members', 'bases', 'initializers', 'bindings', 'unresolved')):
-            raise GraphError('GRAPH_PROTOCOL_ERROR', '类型上下文缺少关系数组')
-        return result
+        return self.call("getTypeContext", root, key=index_key(node))
 
     def location(self, root, node):
-        result = self.call("getLocation", root, key=index_key(node))
-        if (not isinstance(result, dict)
-                or not isinstance(result.get('filePath'), str)
-                or not isinstance(result.get('key'), dict)
-                or index_key(result['key']) != index_key(node)
-                or not (result.get('container') is None or isinstance(result.get('container'), dict))
-                or not isinstance(result.get('containers'), list)):
-            raise GraphError('GRAPH_PROTOCOL_ERROR', '所属类型结果缺少合法位置')
-        for item in result['containers']:
-            if not isinstance(item, dict) or not isinstance(item.get('kind'), str):
-                raise GraphError('GRAPH_PROTOCOL_ERROR', '所属容器列表包含无效项')
-            symbol_key(item)
-        if result.get('fixture') is not None:
-            index_key(result['fixture'])
-        return result
+        return self.call("getLocation", root, key=index_key(node))
 
     def content(self, root, node=None, file=None):
         selector = {"kind": "file", "filePath": file} if file is not None else index_key(node)
         result = self.call("getContent", root, input=selector)
-        if not isinstance(result, dict) or not isinstance(result.get('source'),str) or not isinstance(result.get('filePath'),str):
-            raise GraphError('GRAPH_PROTOCOL_ERROR', '源码结果缺少合法source或filePath')
         if node is not None:
-            resolved = result.get('node')
-            if not isinstance(resolved, dict) or symbol_key(resolved) != symbol_key(selector):
-                raise GraphError('GRAPH_PROTOCOL_ERROR', '源码节点与请求的定位键不一致')
-            if 'symbolId' in selector and selector['symbolId'] != resolved.get('id'):
-                raise GraphError('GRAPH_PROTOCOL_ERROR', '源码节点与请求的symbolId不一致')
-            spans = result.get('spans')
-            if not isinstance(spans, list) or not spans or any(
-                not isinstance(s, dict) or not isinstance(s.get('filePath'), str)
-                or type(s.get('startLine')) is not int or type(s.get('endLine')) is not int
-                or not 1 <= s['startLine'] <= s['endLine']
-                for s in spans
-            ):
-                raise GraphError('GRAPH_PROTOCOL_ERROR', '源码结果缺少合法spans范围')
-            result = {**result, 'node': {**resolved, **selector}}
+            result = {**result, 'node': {**result['node'], **selector}}
         return result
 
     def file_imports(self, root: Path, file: str) -> dict:
         """查询单文件的结构化导入及工程解析状态。"""
-        result = self.call("getFileImports", root, filePath=file)
-        if not isinstance(result, dict) or not isinstance(result.get('filePath'), str) or not isinstance(result.get('imports'), list):
-            raise GraphError('GRAPH_PROTOCOL_ERROR', '文件导入结果格式无效')
-        return result
+        return self.call("getFileImports", root, filePath=file)
 
     def file_symbols(self, root: Path, file: str) -> dict:
         """查询单文件的全部符号及模块级顶层语句块。"""
-        result = self.call("getFileSymbols", root, filePath=file)
-        if (not isinstance(result, dict) or not isinstance(result.get('filePath'), str)
-                or not isinstance(result.get('symbols'), list) or not isinstance(result.get('topLevelBlocks'), list)):
-            raise GraphError('GRAPH_PROTOCOL_ERROR', '文件符号结果格式无效')
-        return result
+        return self.call("getFileSymbols", root, filePath=file)
