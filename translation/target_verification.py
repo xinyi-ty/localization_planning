@@ -201,7 +201,7 @@ def probe_compilation(
         language, sorted({case["filePath"] for case in cases}), project, log,
         base_image=base_image, extra_args=("probe",), label="编译探测",
     )
-    return extract_diagnostics(language, log) if exc is not None else []
+    return extract_diagnostics(language, log, project=project) if exc is not None else []
 
 
 def run_target_tests(
@@ -225,7 +225,7 @@ def run_target_tests(
     )
     if exc is not None:
         failure = RuntimeError(f"容器公测命令失败，退出码 {exc.returncode}，详见 {log}")
-        failure.repair_diagnostics = test_failure_diagnostics(language, log)
+        failure.repair_diagnostics = test_failure_diagnostics(language, log, project=project)
         raise failure from exc
 
     if language == "Rust":
@@ -256,7 +256,7 @@ def run_target_tests(
         failure = RuntimeError(
             f"公测报告未通过：缺少 {missing}，额外 {extra}，失败或跳过 {sorted(failed)}，详见 {log}"
         )
-        diagnostics = test_failure_diagnostics(language, log)
+        diagnostics = test_failure_diagnostics(language, log, project=project)
         failure.repair_diagnostics = diagnostics
         raise failure
     return {"passed_cases": sorted(observed), "passed_instances": len(results)}

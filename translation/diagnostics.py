@@ -64,9 +64,20 @@ NOISE = re.compile(
 MAX_DIAGNOSTICS = 40
 MAX_DIAGNOSTIC_CHARS = 400
 TAIL_FALLBACK_LINES = 20
+MAX_CONTEXT_SNIPPETS = 10
+CONTEXT_RADIUS = 2
 
 # Rust 错误段内的位置行与源码行，跟着所属 error 一起保留。
 RUST_CONTEXT = re.compile(r"^\s*(?:-->|\||=|\d+\s*\|)")
+
+# 编译/运行期诊断中常见的文件行号位置形态（供附带报错行上下文使用）。
+_SRC_EXT = r"(?:java|cs|cpp|cc|cxx|c|h|hpp|hh|hxx|py|rs)"
+_LOCATION_PATTERNS = (
+    re.compile(rf"(?P<path>(?:/workspace/|/target_project/)?[^\s:()\"']+\.{_SRC_EXT}):\[(?P<line>\d+)(?:,\d+)?\]"),
+    re.compile(rf"(?P<path>(?:/workspace/|/target_project/)?[^\s:()\"']+\.{_SRC_EXT})\((?P<line>\d+)(?:,\d+)?\)"),
+    re.compile(rf"(?P<path>(?:/workspace/|/target_project/)?[^\s:()\"']+\.{_SRC_EXT}):(?P<line>\d+)(?::\d+)?\b"),
+    re.compile(r'File "(?P<path>(?:/workspace/|/target_project/)?[^"]+\.py)", line (?P<line>\d+)'),
+)
 
 
 def _normalize(line: str) -> str:
@@ -86,18 +97,32 @@ def _collect_matching_lines(
     collected: list[str] = []
     seen: set[str] = set()
     in_rust_error = False
+    rust_panic_lines = 0
     for line in text.splitlines():
         stripped = line.rstrip()
         if not stripped.strip() or NOISE.search(stripped):
+            rust_panic_lines = 0
             continue
         if rust_blocks and language == "Rust":
             if re.match(r"^(?:error|warning)(?:\[E\d+\])?:", stripped):
+                rust_panic_lines = 0
                 in_rust_error = stripped.startswith("error")
                 if not in_rust_error:
                     continue
+            elif extra_patterns and "panicked at" in stripped:
+                in_rust_error = False
+                rust_panic_lines = 5
+            elif rust_panic_lines > 0 and not (
+                stripped.startswith("note: run with `RUST_BACKTRACE")
+                or stripped.startswith("---- ")
+                or stripped == "failures:"
+                or stripped.startswith("test result:")
+            ):
+                rust_panic_lines -= 1
             elif not (in_rust_error and RUST_CONTEXT.search(stripped)) and not any(
                 pattern.search(stripped) for pattern in extra_patterns
             ):
+                rust_panic_lines = 0
                 continue
         elif not any(pattern.search(stripped) for pattern in (*patterns, *extra_patterns)):
             continue
@@ -112,8 +137,65 @@ def _collect_matching_lines(
     return collected
 
 
-def extract_diagnostics(language: str, log: Path) -> list[str]:
-    """抽取去重后的诊断行，供修正请求使用；无诊断时返回空列表。"""
+def _resolve_diagnostic_file(raw_path: str, project_root: Path) -> tuple[str, Path] | None:
+    """将诊断中的容器/相对路径安全映射回候选工程内真实文件。"""
+    cleaned = raw_path
+    for prefix in ("/workspace/", "/target_project/"):
+        if cleaned.startswith(prefix):
+            cleaned = cleaned[len(prefix):]
+            break
+    if cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    candidate = Path(cleaned)
+    resolved = candidate.resolve() if candidate.is_absolute() else (project_root / candidate).resolve()
+    if not resolved.is_relative_to(project_root) or not resolved.is_file():
+        return None
+    return resolved.relative_to(project_root).as_posix(), resolved
+
+
+def _attach_source_context(language: str, diagnostics: list[str], project: Path | None) -> list[str]:
+    """为带文件行号的诊断附带 line±2 源码上下文（Rust 仅对运行期 panicked at 行附带，编译期自带）。"""
+    if project is None or not diagnostics:
+        return diagnostics
+    project_root = project.resolve()
+    output: list[str] = []
+    seen_locs: set[tuple[str, int]] = set()
+    file_cache: dict[Path, list[str]] = {}
+    attached = 0
+    for entry in diagnostics:
+        output.append(entry)
+        if attached >= MAX_CONTEXT_SNIPPETS:
+            continue
+        if language == "Rust" and "panicked at" not in entry:
+            continue
+        match = next((m for pat in _LOCATION_PATTERNS if (m := pat.search(entry))), None)
+        if not match:
+            continue
+        resolved_info = _resolve_diagnostic_file(match.group("path"), project_root)
+        if resolved_info is None:
+            continue
+        rel_posix, resolved = resolved_info
+        line_no = int(match.group("line"))
+        if (rel_posix, line_no) in seen_locs:
+            continue
+        if resolved not in file_cache:
+            file_cache[resolved] = resolved.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = file_cache[resolved]
+        if not (1 <= line_no <= len(lines)):
+            continue
+        seen_locs.add((rel_posix, line_no))
+        attached += 1
+        start = max(1, line_no - CONTEXT_RADIUS)
+        end = min(len(lines), line_no + CONTEXT_RADIUS)
+        output.append(f"  Context ({rel_posix}:{start}-{end}):")
+        for idx in range(start, end + 1):
+            marker = ">" if idx == line_no else " "
+            output.append(f"  {marker} {idx:4d} | {lines[idx - 1][:MAX_DIAGNOSTIC_CHARS]}")
+    return output
+
+
+def extract_diagnostics(language: str, log: Path, *, project: Path | None = None) -> list[str]:
+    """抽取去重后的诊断行（可选附带源码上下文），供修正请求使用；无诊断时返回空列表。"""
     patterns = DIAGNOSTIC_PATTERNS.get(language)
     if not patterns:
         raise ValueError(f"不支持的诊断语言：{language}")
@@ -121,11 +203,12 @@ def extract_diagnostics(language: str, log: Path) -> list[str]:
         raise ValueError(f"编译日志缺失：{log}")
 
     text = log.read_text(encoding="utf-8", errors="replace")
-    return _collect_matching_lines(language, text, patterns, rust_blocks=True)
+    collected = _collect_matching_lines(language, text, patterns, rust_blocks=True)
+    return _attach_source_context(language, collected, project)
 
 
-def test_failure_diagnostics(language: str, log: Path) -> list[str]:
-    """从五种语言的累计公测失败日志中单次抽取编译、运行期异常及断言失败诊断。"""
+def test_failure_diagnostics(language: str, log: Path, *, project: Path | None = None) -> list[str]:
+    """从五种语言的累计公测失败日志中单次抽取编译、运行期异常及断言失败诊断（可选附带源码上下文）。"""
     patterns = DIAGNOSTIC_PATTERNS.get(language)
     if not patterns or not log.is_file():
         return []
@@ -134,11 +217,11 @@ def test_failure_diagnostics(language: str, log: Path) -> list[str]:
         language, text, patterns, rust_blocks=True, extra_patterns=TEST_FAILURE_PATTERNS.get(language, ()),
     )
     if collected:
-        return collected
+        return _attach_source_context(language, collected, project)
     tail = [
         line.rstrip()[:MAX_DIAGNOSTIC_CHARS]
         for line in text.splitlines()
         if line.strip() and not line.lstrip().startswith("$ ") and not NOISE.search(line)
     ]
-    return tail[-TAIL_FALLBACK_LINES:]
+    return _attach_source_context(language, tail[-TAIL_FALLBACK_LINES:], project)
 

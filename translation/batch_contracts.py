@@ -94,20 +94,12 @@ def test_texts(
 def validated_files(
     response: dict, project: Path, language: str, number: int,
     entries: list[dict], target_files: dict[str, str],
-    *, allow_missing: bool = True,
 ) -> tuple[dict[Path, bytes], list[dict]]:
     """校验增量协议（create_files + edits）并生成最终待写入的业务源码字节流。"""
     payload = json_response(response)
-    if set(payload) != {"create_files", "edits", "missing", "implemented"}:
-        raise ReplyFormatError("翻译回复须且仅含 create_files、edits、missing 和 implemented")
-    missing = payload["missing"]
+    if set(payload) != {"create_files", "edits", "implemented"}:
+        raise ReplyFormatError("翻译回复须且仅含 create_files、edits 和 implemented")
     create_files_arg, edits_arg = payload["create_files"], payload["edits"]
-    if not isinstance(missing, list) or any(not isinstance(v, str) or not v.strip() for v in missing):
-        raise ReplyFormatError("missing 必须是非空字符串组成的列表或空列表")
-    if missing:
-        if not allow_missing:
-            raise ReplyFormatError("修正轮不得声明 missing：诊断已指明问题，须在 create_files 或 edits 中修复。")
-        raise ValueError("模型声明缺少实现：" + "、".join(missing))
     if not isinstance(create_files_arg, dict):
         raise ReplyFormatError("create_files 须为目标路径到完整源代码的字典")
     if not isinstance(edits_arg, list):

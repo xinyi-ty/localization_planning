@@ -61,8 +61,6 @@ def _request_files(
     target_files: dict[str, str],
     logs: Path,
     prefix: str,
-    *,
-    allow_missing: bool = True,
 ) -> dict:
     """请求模型、按统一反馈机制重试并写入通过校验的业务源码。"""
     attempt = 0
@@ -94,7 +92,6 @@ def _request_files(
     def validate(response: dict) -> tuple[dict[Path, bytes], list[dict]]:
         return validated_files(
             response, project, target_language, number, entries, target_files,
-            allow_missing=allow_missing,
         )
 
     (files, implemented), _ = request_with_feedback(messages, validate, "翻译", max_retries=2, send=send)
@@ -153,5 +150,4 @@ def translate_repair(
     return _request_files(
         messages, project, batch["target_language"], batch["batch"], entries,
         produced, logs, f"translation_repair_{round_number:03d}",
-        allow_missing=False,
     )
