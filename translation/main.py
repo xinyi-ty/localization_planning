@@ -108,11 +108,9 @@ def _locate_batch_work(
 def _verify_and_repair_batch(
     locator: Localization,
     paths: RepositoryPaths,
-    repo_name: str,
     number: int,
     last_batch: int,
     cumulative_cases: list[dict],
-    effective_new_cases: list[dict],
     candidate: Path,
     test_paths: list[Path],
     build_files: dict[str, str],
@@ -150,21 +148,13 @@ def _verify_and_repair_batch(
                 batch_logs, locator.graph, base_image=base_image,
             ), None
         except RuntimeError as exc:
-            if not has_translation and number < last_batch:
-                return None, str(exc)
+            if not has_translation:
+                if number < last_batch:
+                    return None, str(exc)
+                raise
             diagnostics = getattr(exc, "repair_diagnostics", None)
             if not diagnostics or repair_round >= MAX_REPAIR_ROUNDS:
                 raise
-            if batch_input is None:
-                batch_input = {
-                    "repository": repo_name, "batch": number, "source_root": paths.source,
-                    "source_language": locator.source, "target_language": locator.target,
-                    "new_cases": effective_new_cases,
-                    "source_functions": [],
-                    "source_ranges": {"entry_units": [], "dependencies": {"project": [], "external": []}},
-                }
-                target_dependencies = []
-                batch_summary["mode"] = "reuse_previous_repaired"
             repair_round += 1
             set_phase(f"测试诊断修正 {repair_round}")
             translation = translate_repair(
@@ -328,7 +318,7 @@ def run_repository(config: dict) -> dict:
                 batch_summary.update(translation)
 
             tested, deferred_reuse = _verify_and_repair_batch(
-                locator, paths, repo_name, number, last_batch, cumulative_cases, effective_new_cases,
+                locator, paths, number, last_batch, cumulative_cases,
                 candidate, test_paths, build_files, batch_logs, published,
                 batch_input, target_dependencies, batch_summary, _set_phase,
                 base_image=task.base_image,

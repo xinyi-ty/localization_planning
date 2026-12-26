@@ -159,31 +159,49 @@ def _rust_results(list_file: Path, log: Path) -> list[tuple[TestIdentity, bool]]
     return results
 
 
-def probe_compilation(
-    language: str, cases: list[dict], project: Path, logs: Path, *, base_image: str,
-) -> list[str]:
-    """只编译或收集本批累计公测，返回可供模型修正的诊断；通过时返回空列表。"""
+def _docker_run_tests(
+    language: str,
+    case_files: list[str],
+    project: Path,
+    log: Path,
+    *,
+    base_image: str,
+    extra_mounts: tuple[str, ...] = (),
+    extra_args: tuple[str, ...] = (),
+    label: str,
+) -> subprocess.CalledProcessError | None:
+    """在离线 Harbor 基础镜像中执行 run_tests.sh，写入命令日志并返回非零退出异常。"""
     script = Path(__file__).resolve().parents[1] / "docker" / "run_tests.sh"
-    log = logs / "probe.log"
-    case_files = sorted({case["filePath"] for case in cases})
     command = [
         "docker", "run", "--rm", "--pull", "never", "--network", "none",
         "--mount", f"type=bind,source={project},target=/target_project,readonly",
+        *extra_mounts,
         "--mount", f"type=bind,source={script},target=/run_tests.sh,readonly",
         "--workdir", "/workspace", base_image,
-        "bash", "/run_tests.sh", language, "probe", *case_files,
+        "bash", "/run_tests.sh", language, *extra_args, *case_files,
     ]
     with log.open("w", encoding="utf-8") as stream:
         stream.write(f"$ {shlex.join(command)}\n")
         stream.flush()
         try:
             subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT, timeout=240, check=True)
-        except subprocess.CalledProcessError:
-            # 探测失败是预期路径，诊断由调用方决定是否回喂。
-            return extract_diagnostics(language, log)
+        except subprocess.CalledProcessError as exc:
+            return exc
         except (OSError, subprocess.TimeoutExpired) as exc:
-            raise RuntimeError(f"编译探测未完成，详见 {log}") from exc
-    return []
+            raise RuntimeError(f"{label}未完成，详见 {log}") from exc
+    return None
+
+
+def probe_compilation(
+    language: str, cases: list[dict], project: Path, logs: Path, *, base_image: str,
+) -> list[str]:
+    """只编译或收集本批累计公测，返回可供模型修正的诊断；通过时返回空列表。"""
+    log = logs / "probe.log"
+    exc = _docker_run_tests(
+        language, sorted({case["filePath"] for case in cases}), project, log,
+        base_image=base_image, extra_args=("probe",), label="编译探测",
+    )
+    return extract_diagnostics(language, log) if exc is not None else []
 
 
 def run_target_tests(
@@ -198,29 +216,17 @@ def run_target_tests(
 ) -> dict:
     """在 Harbor 离线基础镜像运行本批累计公测，并按原用例身份核对报告。"""
     expected = expected_tests(language, cases, original_tests, graph)
-    script = Path(__file__).resolve().parents[1] / "docker" / "run_tests.sh"
     log = logs / "tests.log"
-    case_files = sorted({case["filePath"] for case in cases})
-    command = [
-        "docker", "run", "--rm", "--pull", "never", "--network", "none",
-        "--mount", f"type=bind,source={project},target=/target_project,readonly",
-        "--mount", f"type=bind,source={logs},target=/test_logs",
-        "--mount", f"type=bind,source={script},target=/run_tests.sh,readonly",
-        "--workdir", "/workspace", base_image,
-        "bash", "/run_tests.sh", language, *case_files,
-    ]
-    with log.open("w", encoding="utf-8") as stream:
-        stream.write(f"$ {shlex.join(command)}\n")
-        stream.flush()
-        try:
-            subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT, timeout=240, check=True)
-        except subprocess.CalledProcessError as exc:
-            failure = RuntimeError(f"容器公测命令失败，退出码 {exc.returncode}，详见 {log}")
-            diagnostics = test_failure_diagnostics(language, log)
-            failure.repair_diagnostics = diagnostics
-            raise failure from exc
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise RuntimeError(f"容器公测未完成，详见 {log}") from exc
+    exc = _docker_run_tests(
+        language, sorted({case["filePath"] for case in cases}), project, log,
+        base_image=base_image,
+        extra_mounts=("--mount", f"type=bind,source={logs},target=/test_logs"),
+        label="容器公测",
+    )
+    if exc is not None:
+        failure = RuntimeError(f"容器公测命令失败，退出码 {exc.returncode}，详见 {log}")
+        failure.repair_diagnostics = test_failure_diagnostics(language, log)
+        raise failure from exc
 
     if language == "Rust":
         results = _rust_results(logs / ".public-list.txt", log)

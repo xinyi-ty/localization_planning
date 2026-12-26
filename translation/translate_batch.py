@@ -1,14 +1,14 @@
 """读取本批原文、请求翻译/修正并写入通过校验的业务源码。"""
-from collections.abc import Callable
 import json
 from pathlib import Path
 from urllib.error import HTTPError
 
 from localization.codegraph import symbol_identity
 from localization.file_context import SourceText
-from localization.llm import ReplyFormatError, _call_model, json_response, request_with_feedback
+from localization.llm import _call_model, request_with_feedback
 
 from .batch_contracts import SOURCE_LAYOUTS, source_blocks, test_texts, validated_files
+from .file_tools import iter_business_files
 from .system_prompt import build_repair_messages, build_translation_messages
 from .target_project import PublishedTranslation
 
@@ -61,7 +61,8 @@ def _request_files(
     target_files: dict[str, str],
     logs: Path,
     prefix: str,
-    precheck: Callable[[dict], None] | None = None,
+    *,
+    allow_missing: bool = True,
 ) -> dict:
     """请求模型、按统一反馈机制重试并写入通过校验的业务源码。"""
     attempt = 0
@@ -91,9 +92,10 @@ def _request_files(
         return response
 
     def validate(response: dict) -> tuple[dict[Path, bytes], list[dict]]:
-        if precheck is not None:
-            precheck(response)
-        return validated_files(response, project, target_language, number, entries, target_files)
+        return validated_files(
+            response, project, target_language, number, entries, target_files,
+            allow_missing=allow_missing,
+        )
 
     (files, implemented), _ = request_with_feedback(messages, validate, "翻译", max_retries=2, send=send)
     for path, raw in files.items():
@@ -139,32 +141,17 @@ def translate_repair(
     context, entries, target_files = _batch_context(
         batch, project, test_paths, previous, target_dependencies)
     # 本批产物尚未发布，previous.files 不含它们；修正范围是候选工程里已写出的全部业务源码。
-    layout = SOURCE_LAYOUTS[batch["target_language"]]
-    # 公测目录与构建配置只读，修正范围只能是业务源码布局内的文件。
-    readonly_roots = {"public_test", "public_tests", "tests"}
     produced = {
-        path.relative_to(project).as_posix():
-            SourceText(path.read_bytes(), batch["target_language"] == "Python").text
-        for root, suffixes in layout.items()
-        for path in sorted((project / root).rglob("*"))
-        if path.is_file() and path.suffix in suffixes
-        and not any(part in readonly_roots for part in path.relative_to(project).parts)
+        rel.as_posix(): SourceText((project / rel).read_bytes(), batch["target_language"] == "Python").text
+        for rel in iter_business_files(project, batch["target_language"])
     }
     if not produced:
         raise ValueError("编译修正前未找到任何业务源码")
     context["existing_paths"] = sorted(produced)
     context["target_files"] = produced
-    messages = build_repair_messages(context, build_files, produced, diagnostics)
-    # 修正轮的诊断已明确指出问题，模型仍把符号名塞进 missing 时按格式错误重试，
-    # 而不是让 validated_files 的硬失败终止整仓。
-    def reject_missing(response: dict) -> None:
-        payload = json_response(response)
-        if isinstance(payload.get("missing"), list) and payload["missing"]:
-            raise ReplyFormatError(
-                "修正轮不得声明 missing：诊断已指明问题，须在 create_files 或 edits 中修复。")
-
+    messages = build_repair_messages(context, build_files, diagnostics)
     return _request_files(
         messages, project, batch["target_language"], batch["batch"], entries,
         produced, logs, f"translation_repair_{round_number:03d}",
-        precheck=reject_missing,
+        allow_missing=False,
     )

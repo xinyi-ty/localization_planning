@@ -1,6 +1,5 @@
 """全批次翻译结束后调用 Harbor Verifier（离线容器执行 tests/test.sh）进行私有测试验收。"""
 
-import argparse
 import json
 from pathlib import Path
 import shlex
@@ -8,9 +7,9 @@ import shutil
 import subprocess
 import tempfile
 
-from localization.config import HarborTask, load_harbor_task
+from localization.config import HarborTask
 
-from .file_tools import SOURCE_LAYOUTS, _READONLY_DIRS
+from .file_tools import READONLY_DIRS, SOURCE_LAYOUTS, iter_business_files
 
 
 def _stage_business_overlay(
@@ -20,21 +19,14 @@ def _stage_business_overlay(
     business_files: set[str] | None,
 ) -> list[str]:
     """仅收集业务源码文件到只读覆盖层，避免批次构建文件或公测目录污染 Harbor 基线。"""
-    skip_dirs = _READONLY_DIRS | {".git", ".codegraph"}
+    skip_dirs = READONLY_DIRS | {".git", ".codegraph"}
     layout = SOURCE_LAYOUTS[language]
     staged: list[str] = []
-
-    if business_files is not None:
-        candidates = [Path(rel) for rel in sorted(business_files)]
-    else:
-        candidates = []
-        for root_name, suffixes in layout.items():
-            base = translated_target if root_name == "." else translated_target / root_name
-            if not base.is_dir():
-                continue
-            for path in sorted(base.rglob("*")):
-                if path.is_file() and path.suffix in suffixes:
-                    candidates.append(path.relative_to(translated_target))
+    candidates = (
+        [Path(rel) for rel in sorted(business_files)]
+        if business_files is not None
+        else iter_business_files(translated_target, language)
+    )
 
     for rel in candidates:
         if any(part in skip_dirs or part.startswith(".") for part in rel.parts):
@@ -128,27 +120,3 @@ def run_harbor_verifier(
         "verifier_dir": str(eval_logs / "verifier"),
         "metrics": metrics,
     }
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dataset", required=True, help="Harbor 数据集根目录")
-    parser.add_argument("--pair", required=True, help="翻译对名称，例如 Python_to_Rust")
-    parser.add_argument("--repo", required=True, help="仓库任务目录名")
-    parser.add_argument("--target", required=True, help="已完成翻译的目标工程目录")
-    parser.add_argument("--output", required=True, help="验收日志输出目录")
-    parser.add_argument("--timeout", type=int, default=300, help="容器超时秒数")
-    args = parser.parse_args()
-
-    task = load_harbor_task(Path(args.dataset).expanduser().resolve(), args.pair, args.repo)
-    result = run_harbor_verifier(
-        task,
-        Path(args.target).expanduser().resolve(),
-        Path(args.output).expanduser().resolve(),
-        timeout_seconds=args.timeout,
-    )
-    print(json.dumps(result, ensure_ascii=False, indent=2))
-
-
-if __name__ == "__main__":
-    main()

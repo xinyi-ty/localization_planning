@@ -6,7 +6,7 @@ import shutil
 
 from localization.codegraph import SymbolIdentity, symbol_identity
 
-from .file_tools import SOURCE_LAYOUTS, _READONLY_DIRS
+from .file_tools import iter_business_files
 
 
 @dataclass
@@ -64,21 +64,10 @@ def publish_project(candidate: Path, project: Path, previous: Path) -> None:
 
 def seed_initial_business_files(original_tests: Path, target: Path, language: str) -> set[str]:
     """将 Harbor 任务自带的初始业务脚手架（如 Rust src/*.rs）拷入正式工程并返回其相对路径集合。"""
-    layout = SOURCE_LAYOUTS[language]
-    skip_dirs = _READONLY_DIRS | {".git", ".codegraph"}
     seeded: set[str] = set()
-    for root_name, suffixes in layout.items():
-        base = original_tests if root_name == "." else original_tests / root_name
-        if not base.is_dir():
-            continue
-        for src in sorted(base.rglob("*")):
-            if not src.is_file() or src.suffix not in suffixes:
-                continue
-            rel = src.relative_to(original_tests)
-            if any(part in skip_dirs or part.startswith(".") for part in rel.parts):
-                continue
-            dst = target / rel
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dst)
-            seeded.add(rel.as_posix())
+    for rel in iter_business_files(original_tests, language):
+        dst = target / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(original_tests / rel, dst)
+        seeded.add(rel.as_posix())
     return seeded

@@ -15,8 +15,26 @@ SOURCE_LAYOUTS = {
     "Rust": {"src": {".rs"}},
 }
 
-_READONLY_DIRS = {"public_test", "public_tests", "tests"}
+READONLY_DIRS = {"public_test", "public_tests", "tests"}
 _FENCE_RE = re.compile(r"```[^\r\n]*\r?\n.*?\r?\n[ \t]*```", re.DOTALL)
+
+
+def iter_business_files(root: Path, language: str) -> list[Path]:
+    """按语言业务布局扫描 root 下的源码文件，跳过只读测试目录、隐藏目录及索引。"""
+    skip_dirs = READONLY_DIRS | {".git", ".codegraph"}
+    found: set[Path] = set()
+    for root_name, suffixes in SOURCE_LAYOUTS[language].items():
+        base = root if root_name == "." else root / root_name
+        if not base.is_dir():
+            continue
+        for path in base.rglob("*"):
+            if not path.is_file() or path.suffix not in suffixes:
+                continue
+            rel = path.relative_to(root)
+            if any(part in skip_dirs or part.startswith(".") for part in rel.parts):
+                continue
+            found.add(rel)
+    return sorted(found)
 
 
 def _validate_source_path(name: str, project: Path, language: str) -> Path:
@@ -27,7 +45,7 @@ def _validate_source_path(name: str, project: Path, language: str) -> Path:
     if (path.is_absolute() or path.as_posix() != name
             or any(part.startswith(".") for part in path.parts)
             or any(char in name for char in "\\:\0")
-            or path.parts[0] in _READONLY_DIRS):
+            or path.parts[0] in READONLY_DIRS):
         raise ValueError(f"业务源码路径不符合 {language} 工程布局：{name!r}")
     if not any(path.is_relative_to(root) and path.suffix in suffixes
                for root, suffixes in SOURCE_LAYOUTS[language].items()):
@@ -119,8 +137,6 @@ def edit_file(
         raise ValueError(f"业务源码路径与现有工程或本批写入范围冲突：{name!r}")
     current = target_files[name]
     for item in edits:
-        if not isinstance(item, dict) or set(item) != {"path", "search", "replace"}:
-            raise ReplyFormatError("edits 中每项须且仅含 path、search 和 replace")
         current = _apply_single_edit(name, current, item["search"], item["replace"])
     _check_source_text(name, current, language)
     return target, current.encode("utf-8")

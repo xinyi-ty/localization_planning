@@ -46,47 +46,25 @@ def _merge_spans(spans: list[tuple[int, int]]) -> list[list[int]]:
 def source_blocks(
     source_root: Path, ranges: dict, language: str, *, max_chars: int = MAX_SOURCE_CONTEXT_CHARS,
 ) -> list[dict]:
-    """按文件、行号带出入口与项目内依赖原文；超预算时优先保留入口并裁剪依赖。"""
+    """按文件、行号带出入口与项目内依赖原文；超出字符预算时显式报错。"""
     file_lines: dict[str, list[str]] = {}
-    entry_spans = [_validated_span(row, source_root, language, file_lines) for row in ranges["entry_units"]]
-    dep_spans = [_validated_span(row, source_root, language, file_lines) for row in ranges["dependencies"]["project"]]
-
-    kept_by_file: dict[str, list[tuple[int, int]]] = {}
-    for name, first, last in entry_spans:
-        kept_by_file.setdefault(name, []).append((first, last))
-    for name, spans in list(kept_by_file.items()):
-        kept_by_file[name] = [tuple(pair) for pair in _merge_spans(spans)]
-
-    used_chars = sum(
-        len("".join(file_lines[name][first - 1:last]))
-        for name, spans in kept_by_file.items()
-        for first, last in spans
-    )
-    dropped = 0
-    for name, first, last in dep_spans:
-        existing = kept_by_file.get(name, [])
-        if any(s <= first and last <= e for s, e in existing):
-            continue
-        added_chars = sum(
-            len(file_lines[name][line - 1])
-            for line in range(first, last + 1)
-            if not any(s <= line <= e for s, e in existing)
-        )
-        if used_chars + added_chars > max_chars:
-            dropped += 1
-            continue
-        kept_by_file[name] = [tuple(pair) for pair in _merge_spans([*existing, (first, last)])]
-        used_chars += added_chars
-
-    if dropped:
-        logger.warning("源码上下文超出 %d 字符预算，已裁剪 %d 个项目依赖片段", max_chars, dropped)
+    spans_by_file: dict[str, list[tuple[int, int]]] = {}
+    for row in (*ranges["entry_units"], *ranges["dependencies"]["project"]):
+        name, first, last = _validated_span(row, source_root, language, file_lines)
+        spans_by_file.setdefault(name, []).append((first, last))
 
     blocks = []
-    for name, spans in sorted(kept_by_file.items()):
+    total_chars = 0
+    for name in sorted(spans_by_file):
         lines = file_lines[name]
-        for first, last in spans:
-            blocks.append({"filePath": name, "startLine": first, "endLine": last,
-                           "source": "".join(lines[first - 1:last])})
+        for first, last in _merge_spans(spans_by_file[name]):
+            text = "".join(lines[first - 1:last])
+            total_chars += len(text)
+            blocks.append({"filePath": name, "startLine": first, "endLine": last, "source": text})
+    if total_chars > max_chars:
+        raise ValueError(
+            f"源码上下文超出 {max_chars} 字符预算（实际 {total_chars} 字符），请缩小分批粒度或检查依赖切片"
+        )
     return blocks
 
 
@@ -116,6 +94,7 @@ def test_texts(
 def validated_files(
     response: dict, project: Path, language: str, number: int,
     entries: list[dict], target_files: dict[str, str],
+    *, allow_missing: bool = True,
 ) -> tuple[dict[Path, bytes], list[dict]]:
     """校验增量协议（create_files + edits）并生成最终待写入的业务源码字节流。"""
     payload = json_response(response)
@@ -126,6 +105,8 @@ def validated_files(
     if not isinstance(missing, list) or any(not isinstance(v, str) or not v.strip() for v in missing):
         raise ReplyFormatError("missing 必须是非空字符串组成的列表或空列表")
     if missing:
+        if not allow_missing:
+            raise ReplyFormatError("修正轮不得声明 missing：诊断已指明问题，须在 create_files 或 edits 中修复。")
         raise ValueError("模型声明缺少实现：" + "、".join(missing))
     if not isinstance(create_files_arg, dict):
         raise ReplyFormatError("create_files 须为目标路径到完整源代码的字典")

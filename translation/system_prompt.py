@@ -17,7 +17,7 @@ IMPLEMENTATION PROTOCOL
    Determine return types from both source return semantics and target test assertions. Use native Boolean types (such as bool or boolean) for true/false outcomes; use optional or nullable wrappers only when value absence has distinct behavior in the source or target contract, and verify both true and false assertions (especially where the test framework converts values to Boolean implicitly).
 3. Use production_layout and the exact build files below to choose paths and check that each file can be imported or compiled. Use the target-language standard library and only the external dependencies declared in the supplied build files. Keep the tests, resources, test harness, and build configuration intact. Treat project_structure.txt as a read-only reference for business source paths only; never create or edit build, project, packaging, script, or documentation files (such as .csproj, .sln, CMakeLists.txt, Cargo.toml, pom.xml, pytest.ini, setup.py, requirements.txt, run_tests.sh, or README.md) even if they appear in project_structure.txt.
 4. Review every selected case against the proposed files, including parameterized cases and required imports. Provide complete implementations without placeholders, hard-coded test expectations, or fabricated dependencies. If the supplied evidence cannot support an implementation required to build or run this batch, identify the unresolved requirement in missing.
-5. The public tests may reference names that exist nowhere in the source project: constants, helper functions, type aliases, or namespaces that the target tests introduce as their own convention. A target test may, for example, compare against an identifier such as BACKEND_COREMC where the source only carries the equivalent string literal. Every such name is part of the target contract and must be defined in the produced files: take the value from the semantically equivalent source literal, and derive helper behavior from how the test uses it. Never omit such a name because the source has no same-named symbol, and never report it in missing.
+5. The public tests may reference names that exist nowhere in the source project: constants, helper functions, type aliases, or namespaces that the target tests introduce as their own convention. A target test may, for example, compare against an identifier such as DEFAULT_MODE where the source only carries the equivalent string literal. Every such name is part of the target contract and must be defined in the produced files: take the value from the semantically equivalent source literal, and derive helper behavior from how the test uses it. Never omit such a name because the source has no same-named symbol, and never report it in missing.
 
 OUTPUT CONTRACT
 Return one JSON object containing exactly create_files, edits, missing, and implemented.
@@ -48,32 +48,29 @@ REPAIR PROTOCOL
 2. Fix the cause in the business source files. Public tests, resources, and build files are read-only and must never be modified.
 3. Every name a diagnostic reports as missing is implementable from the tests and the source, and must be defined via create_files or edits. This covers symbols your files fail to expose, namespaces and modules the tests import, and target-test conventions absent from the source. Never copy a diagnostic's symbol name into missing: a non-empty missing fails the batch.
 4. When the fix needs a library or header that the supplied build files do not provide, reimplement the required behavior with the target standard library instead of importing an unavailable dependency.
-5. Keep every behavior that already works. Change only what the diagnostics require: use edits against previous_attempt_files for existing files (copying search verbatim from previous_attempt_files) and create_files only for brand-new files.
+5. Keep every behavior that already works. Change only what the diagnostics require: use edits against target_files for existing files (copying search verbatim from target_files) and create_files only for brand-new files.
 6. Do not silence a diagnostic by deleting the tested behavior, weakening a check, or hard-coding an expected value.
 
 Return the same JSON object as before, containing exactly create_files, edits, missing, and implemented. missing must be an empty list: the diagnostics already state what is wrong, and every one of them is fixable from the supplied evidence. Report the same implemented entries unless a diagnostic shows an entry was implemented incorrectly. Escape every double quote (") and backslash (\\) inside JSON string values as \\" and \\\\."""
 
 
 def build_repair_messages(context: dict, build_files: dict[str, str],
-                          files: dict[str, str], diagnostics: list[str]) -> list[dict[str, str]]:
+                          diagnostics: list[str]) -> list[dict[str, str]]:
     """把编译诊断与当前产物一起交给模型，要求只修正诊断指出的问题。"""
     system = build_translation_messages(context, build_files)[0]["content"]
-    repair = dict(context)
-    repair["previous_attempt_files"] = files
-    repair["diagnostics"] = diagnostics
     return [
         {"role": "system", "content": system + "\n\n" + REPAIR_PROMPT.format(
             diagnostics="\n".join(diagnostics))},
-        {"role": "user", "content": json.dumps(repair, ensure_ascii=False, indent=2)},
+        {"role": "user", "content": json.dumps(context, ensure_ascii=False, indent=2)},
     ]
 
 
 LANGUAGE_GUIDANCE = {
-    "Python": "Resolve package imports as pytest will. Match the exact module exports, class/function names, and attribute/method casing used by the tests (do not rename camelCase names like isPlaying to snake_case when tests access isPlaying), and use default parameters when tests call overloaded zero-arg or variadic signatures.",
-    "Java": "Match Maven source roots, package declarations, and public type names to the tests. Place implementation .java files under src/main/java. Never import external packages not declared in pom.xml (such as org.json); escape regex and string literal backslashes properly.",
-    "C#": "Match namespaces, access modifiers, generic type parameters, and override/virtual signatures to the tests. Place implementation .cs files under src. Never copy Java-only classes (such as ThreadGroup) and ensure valid C# string escape sequences.",
-    "C++": "Keep headers and implementations consistent. Place C++ sources under src and headers under src or include. Check include paths, namespace, signatures, linkage, avoid nonexistent std::setenv or operator[] on std::any, and do not define a global main() that conflicts with GTest::gtest_main.",
-    "Rust": "Use the crate name from Cargo.toml. Place implementation .rs files under src (with src/lib.rs as the library root), declare all test-imported modules/structs/enums/functions as pub, import standard library types explicitly (such as use std::collections::HashMap;), and never import external crates not declared in Cargo.toml (such as base64 or fernet).",
+    "Python": "Resolve package imports as pytest will. Preserve the exact module exports, class/function names, and attribute/method casing used by the tests (do not change identifier casing conventions), and use default parameters when tests call overloaded or optional-argument signatures.",
+    "Java": "Match Maven source roots, package declarations, and public type names to the tests. Place implementation .java files under src/main/java. Only import external packages declared in pom.xml, and escape regex and string literal backslashes properly.",
+    "C#": "Match namespaces, access modifiers, generic type parameters, and override/virtual signatures to the tests. Place implementation .cs files under src. Use .NET standard library types rather than source-language-specific APIs, and ensure valid C# string escape sequences.",
+    "C++": "Keep headers and implementations consistent. Place C++ sources under src and headers under src or include. Check include paths, namespaces, signatures, and linkage; use valid standard C++ APIs, and do not define a global main() that conflicts with GTest::gtest_main.",
+    "Rust": "Use the crate name from Cargo.toml. Place implementation .rs files under src (with src/lib.rs as the library root), declare all test-imported items as pub, import standard library types explicitly, and only use external crates declared in Cargo.toml.",
 }
 
 def build_translation_messages(context: dict, build_files: dict[str, str]) -> list[dict[str, str]]:

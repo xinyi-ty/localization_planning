@@ -52,8 +52,6 @@ def find_target_dependencies(
             visited.add(identity)
             # 继续追踪公测辅助代码，到达已交付的业务定义时记录该依赖。
             calls = graph.callees(project, key)["functions"]
-            if not isinstance(calls, list):
-                raise ValueError(f"目标调用关系不是列表：{key}")
             for call in calls:
                 callee = index_key(call)
                 path = callee["filePath"]
