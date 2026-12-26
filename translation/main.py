@@ -10,7 +10,7 @@ import shutil
 import sys
 
 from localization import Localization
-from localization.config import load_config, load_harbor_task, pair_name, public_directories
+from localization.config import list_harbor_repositories, load_config, load_harbor_task, pair_name, public_directories
 from localization.llm import load_model_settings
 
 from .build_config import prepare_target_test_config
@@ -188,9 +188,7 @@ def run_repository(config: dict) -> dict:
         pair = pair_name(f"{dataset['source_lang']}_to_{dataset['target_lang']}")
         dataset_root = Path(dataset["path"]).expanduser().resolve()
         task = load_harbor_task(dataset_root, pair, repo_name)
-        model = Path(load_model_settings()["model"].strip()).name
-        if not model or model == "..":
-            raise ValueError("LLM_MODEL缺少可用的模型目录名")
+        model = _model_dir_name()
         root = (Path(config["output_dir"]).expanduser() / model).resolve()
         workspace = root / "workspace"
         work_repo = workspace / pair / repo_name
@@ -408,11 +406,101 @@ def run_repository(config: dict) -> dict:
             graph_log.close()
 
 
-def main() -> None:
+def _model_dir_name() -> str:
+    """读取并校验 LLM_MODEL 作为输出子目录名。"""
+    model = Path(load_model_settings()["model"].strip()).name
+    if not model or model == "..":
+        raise ValueError("LLM_MODEL缺少可用的模型目录名")
+    return model
+
+
+def resolve_repositories(config: dict) -> tuple[str, str, list[str], list[str]]:
+    """根据 all_projects / projects 解析待运行仓库列表，跳过已存在工作区的仓库。"""
+    dataset = config["dataset"]
+    pair = pair_name(f"{dataset['source_lang']}_to_{dataset['target_lang']}")
+    dataset_root = Path(dataset["path"]).expanduser().resolve()
+    all_projects = dataset.get("all_projects")
+    if type(all_projects) is not bool:
+        raise ValueError("dataset.all_projects 须为布尔值（true 或 false）")
+    if all_projects:
+        candidates = list_harbor_repositories(dataset_root, pair)
+    else:
+        projects = dataset.get("projects")
+        if not isinstance(projects, list) or not projects or any(
+            not isinstance(name, str) or not name.strip() for name in projects
+        ):
+            raise ValueError("dataset.all_projects 为 false 时，dataset.projects 须为非空仓库名列表")
+        candidates = list(dict.fromkeys(name.strip() for name in projects))
+
+    model = _model_dir_name()
+    workspace_pair = (Path(config["output_dir"]).expanduser() / model).resolve() / "workspace" / pair
+    pending: list[str] = []
+    skipped: list[str] = []
+    for name in candidates:
+        if (workspace_pair / name).is_dir():
+            logger.info("[%s] 已存在工作区，跳过", name)
+            skipped.append(name)
+        else:
+            pending.append(name)
+    return pair, model, pending, skipped
+
+
+def run_repositories(config: dict) -> dict:
+    """串行执行配置的全部目标仓库，单仓失败不中断后续仓库并输出翻译对级汇总。"""
+    pair, model, pending, skipped = resolve_repositories(config)
+    logs_pair = (Path(config["output_dir"]).expanduser() / model).resolve() / "logs" / pair
+    passed: list[str] = []
+    failed: list[str] = []
+    results: dict[str, dict] = {name: {"status": "skipped", "reason": "workspace_exists"} for name in skipped}
+
+    total = len(pending)
+    for index, repo_name in enumerate(pending, 1):
+        logger.info("[%d/%d] 开始处理仓库 %s/%s", index, total, pair, repo_name)
+        repo_config = {**config, "dataset": {**config["dataset"], "repository": repo_name}}
+        try:
+            repo_summary = run_repository(repo_config)
+        except Exception as exc:  # noqa: BLE001 - 单仓失败记入汇总后继续执行后续仓库
+            logger.error("[%d/%d] 仓库 %s 失败：%s", index, total, repo_name, exc)
+            failed.append(repo_name)
+            results[repo_name] = {"status": "failed", "error": str(exc)}
+        else:
+            passed.append(repo_name)
+            results[repo_name] = {
+                "status": "passed",
+                "reward": repo_summary.get("harbor_verification", {}).get("reward"),
+            }
+
+    summary = {
+        "translation_pair": pair,
+        "total": len(pending) + len(skipped),
+        "passed": passed,
+        "failed": failed,
+        "skipped": skipped,
+        "results": results,
+    }
+    logs_pair.mkdir(parents=True, exist_ok=True)
+    write_summary(logs_pair / "run_summary.json", summary)
+    logger.info("[%s] 串行任务结束：成功 %d，失败 %d，跳过 %d", pair, len(passed), len(failed), len(skipped))
+    return summary
+
+
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.parse_args()
+    parser.add_argument("--config", default=None, help="配置文件路径（默认读取项目根目录 default.yaml）")
+    parser.add_argument("--source_lang", default=None, help="覆盖配置中的 dataset.source_lang")
+    parser.add_argument("--target_lang", default=None, help="覆盖配置中的 dataset.target_lang")
+    args = parser.parse_args(argv)
+    if bool(args.source_lang) != bool(args.target_lang):
+        parser.error("--source_lang 和 --target_lang 必须成对指定")
     _configure_logging()
-    print(json.dumps(run_repository(load_config()), ensure_ascii=False, indent=2))
+    config = load_config(args.config)
+    if args.source_lang and args.target_lang:
+        config["dataset"]["source_lang"] = args.source_lang
+        config["dataset"]["target_lang"] = args.target_lang
+    summary = run_repositories(config)
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    if summary["failed"]:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

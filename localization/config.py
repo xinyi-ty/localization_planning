@@ -62,6 +62,14 @@ class HarborTask:
     target_dir: Path
 
 
+
+def list_harbor_repositories(root: Path, pair: str) -> list[str]:
+    """按目录名排序返回指定翻译对下包含 task.toml 的 Harbor 任务名。"""
+    base = (Path(root).expanduser().resolve() / pair_name(pair)).resolve()
+    if not base.is_dir():
+        raise ValueError(f"翻译对目录不存在：{base}")
+    return sorted(p.name for p in base.iterdir() if p.is_dir() and (p / "task.toml").is_file())
+
 def load_harbor_task(root: Path, pair: str, name: str) -> HarborTask:
     """校验 Harbor 任务元数据并返回隔离后的 source_project / target_project 路径。"""
     expected_pair = pair_name(pair)

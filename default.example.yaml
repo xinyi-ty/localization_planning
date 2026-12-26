@@ -2,7 +2,11 @@ dataset:
   path: /path/to/dataset
   source_lang: Java
   target_lang: Python
-  repository: ""
+  # true：串行运行当前翻译对下的全部仓库；false：仅运行 projects 中明确列出的仓库
+  all_projects: false
+  projects:
+    - project_name_1
+    - project_name_2
 output_dir: results
 codegraph:
   base_url: http://127.0.0.1:3000

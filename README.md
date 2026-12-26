@@ -10,13 +10,11 @@ localization_planning/
 ├─ pyproject.toml                   Python 包配置与核心依赖声明
 ├─ default.example.yaml             主配置模板（数据集、CodeGraph 与嵌入模型）
 ├─ .env.example                     LLM 接口与采样参数环境变量模板
-├─ codegraph_api/                   基于 Node.js 24 与 CodeGraph SDK 的 HTTP 索引服务
-│  ├─ package.json                  Node 服务依赖与启动脚本
-│  └─ src/                          服务入口、仓库索引与调用/依赖查询实现
-├─ docker/                          多语言公测沙箱镜像与容器内测试脚本
-│  ├─ Dockerfile                    集成 Python/Java/C#/C++/Rust 工具链的测试镜像
-│  ├─ build_image.sh                构建 localization-test:latest 镜像脚本
-│  └─ run_tests.sh                  容器内统一编译、收集与执行公测入口
+├─ harbor/                          Harbor 数据集构建器与五语言离线基础镜像
+│  ├─ build_translation_harbor.py   生成标准 Harbor 数据集任务脚本
+│  └─ docker_base/build_all.sh      构建 repo-trans-base-{python,java,csharp,cpp,rust}:latest 离线镜像
+├─ docker/                          容器内逐批公测运行入口
+│  └─ run_tests.sh                  在离线基础镜像内统一编译、收集与执行累计公测
 ├─ localization/                    核心定位与规划包
 │  ├─ __init__.py                   导出对外门面类 Localization
 │  ├─ api.py                        统一对外接口（分批、组装、映射、源码获取）与共享分析缓存
@@ -40,13 +38,14 @@ localization_planning/
 └─ translation/                     批次翻译与验证执行包
    ├─ main.py                       仓库工作区初始化、按批编排与运行摘要生成
    ├─ target_project.py             候选工程准备、通过批次发布与已交付状态记录
-   ├─ build_config.py               每批构建配置与测试入口生成
+   ├─ build_config.py               从 Harbor 任务继承构建配置并生成 Rust 分批入口
    ├─ target_dependencies.py        定位当前公测引用的已交付目标侧业务符号
    ├─ system_prompt.py              翻译与修复系统提示词及构建配置上下文构造
    ├─ batch_contracts.py            批次原文/测试切片裁剪与产出文件安全合同校验
    ├─ file_tools.py                 增量翻译文件工具（create_file 与 edit_file 局部替换）
    ├─ translate_batch.py            本批翻译/修正请求调度与校验后源码写入
-   └─ target_verification.py        调用 Docker 镜像执行累计公测并核对结果报告
+   ├─ target_verification.py        在离线基础镜像（--network none）执行累计公测并核对报告
+   └─ harbor_verifier.py            全批次结束后调用 Harbor tests/test.sh 执行私有测试验收
 ```
 
 ---
@@ -57,7 +56,7 @@ localization_planning/
 
 - Python `>= 3.11`
 - Node.js `24.x`（`codegraph_api` 依赖内置 `node:sqlite`，已在 `v24.15.0` 验证）
-- Docker（用于构建与运行多语言沙箱测试容器 `localization-test:latest`）
+- Docker（用于构建与运行五语言离线基础镜像 `repo-trans-base-{python,java,csharp,cpp,rust}:latest`）
 - CUDA GPU（可选，用于本地加速 Jina 嵌入推理或本地部署 vLLM 模型）
 
 ### 2. 安装 Python 依赖
@@ -92,17 +91,17 @@ npm start        # 默认监听 http://127.0.0.1:3000，可通过 HOST/PORT 环�
 
 `JinaEmbeddings` 默认按 `torch.cuda.is_available()` 自动选择设备（有 CUDA 时使用 `cuda` + `float16`，无 CUDA 时使用 `cpu` + `float32`）若机器没有 GPU 或显存不足，可在启动命令前加上 `CUDA_VISIBLE_DEVICES=""`，强制映射阶段改用 CPU 运行
 
-### 5. 构建 Docker 沙箱测试镜像
+### 5. 构建五语言离线基础镜像
 
-首次部署或修改 `docker/Dockerfile`、`docker/run_tests.sh` 后，在项目根目录构建统一的五语言测试镜像（默认标签为 `localization-test:latest`）
+首次部署时，构建 Harbor 评测与逐批沙箱共用的五语言离线基础镜像（运行时强制 `--network none`）
 
 ```bash
-bash docker/build_image.sh
+bash harbor/docker_base/build_all.sh
 ```
 
-### 6. 准备数据集目录
+### 6. 准备 Harbor 数据集目录
 
-数据集需按 `<数据集根目录>/<翻译对>/<仓库名>/` 组织，内部包含 `source_project/` 与 `target_project/`，目标工程的公测文件放置在 `public_test/` 或 `public_tests/` 目录下（可位于子目录）
+数据集按标准 Harbor 结构 `<数据集根目录>/<翻译对>/<仓库名>/` 组织，包含 `task.toml`、`environment/source_project/`、`environment/target_project/`（自带真实构建配置与公测，部分 Rust 任务含初始 `src/*.rs` 脚手架）以及与工作区物理隔离的 `tests/test.sh`（私有测试仅在全部批次结束后执行）
 
 当前支持的 7 个翻译对为：`C#_to_Java`、`C++_to_Python`、`Java_to_C#`、`Java_to_Python`、`Python_to_C++`、`Python_to_Java`、`Python_to_Rust`
 
@@ -173,14 +172,14 @@ PYTHONPATH=. .venv/bin/python -m pytest localization/tests -q
 # 检查 CodeGraph（3000 端口）与 vLLM 服务进程
 pgrep -af 'src/server.js|vllm serve'
 
-# 检查 Docker 测试镜像是否存在
-docker images localization-test:latest
+# 检查五语言离线基础镜像是否存在
+docker images 'repo-trans-base-*'
 ```
 
-若 `codegraph_api` 未运行，使用服务器上的 Node 24 运行时拉起
+若 `codegraph_api` 未运行，使用最新上游目录 `/home/srp/SRP/codegraph_api` 与 Node 24 运行时拉起
 
 ```bash
-cd /home/srp/SRP/localization_planning/codegraph_api
+cd /home/srp/SRP/codegraph_api
 PATH=/home/srp/SRP/RepairAgent_26_11_2/runtime/node-v24.15.0-linux-x64/bin:$PATH nohup npm start > codegraph.log 2>&1 &
 ```
 
@@ -189,8 +188,8 @@ PATH=/home/srp/SRP/RepairAgent_26_11_2/runtime/node-v24.15.0-linux-x64/bin:$PATH
 每次运行前，先核对根目录下的两份配置：
 
 1. **编辑 `default.yaml`**
-   - 更新 `dataset.source_lang`、`dataset.target_lang` 与 `dataset.repository` 为目标仓库
-   - 确认 `dataset.path` 为 `/home/srp/SRP/localization_planning/dataset`
+   - 更新 `dataset.source_lang`、`dataset.target_lang`，设置 `dataset.all_projects`（`true` 跑当前翻译对全部仓库，`false` 只跑 `dataset.projects` 列表）
+   - 确认 `dataset.path` 为 `/home/srp/SRP/localization_planning/harbor_dataset`
    - 确认 `mapping.model_path` 指向 `/home/srp/SRP/RepairAgent_26_11_2/Models/jina-code-embeddings-1.5b`
    - 确认 `codegraph.base_url` 与正在监听的服务端口一致（默认为 `http://127.0.0.1:3000`）
 2. **编辑 `.env`**
@@ -211,6 +210,12 @@ cd /home/srp/SRP/localization_planning
 
 # 显卡显存不足或被 vLLM 占满时（强制映射模块使用 CPU，推荐）
 CUDA_VISIBLE_DEVICES="" .venv/bin/python -m translation.main
+
+# 通过命令行覆盖配置文件或语言对，支持脚本按翻译对串行批量执行
+CUDA_VISIBLE_DEVICES="" .venv/bin/python -m translation.main --config default.yaml --source_lang Python --target_lang Rust
+
+# 单独对已完成翻译的目标工程执行 Harbor 私测验收
+.venv/bin/python -m translation.harbor_verifier --dataset harbor_dataset --pair <翻译对> --repo <仓库名> --target <译文目录> --output <日志目录>
 ```
 
 若需在服务器上跑全量单元测试，需临时将 Node 24 加入 `PATH`
@@ -226,9 +231,11 @@ PATH=/home/srp/SRP/RepairAgent_26_11_2/runtime/node-v24.15.0-linux-x64/bin:$PATH
 - `workspace/<翻译对>/<仓库>/source_project/`：源工程工作副本
 - `workspace/<翻译对>/<仓库>/input/target_project/`：原始目标公测副本
 - `workspace/<翻译对>/<仓库>/target_project/`：累计公测全部通过的当前正式目标工程
+- `logs/<翻译对>/run_summary.json`：串行多仓库运行汇总（成功、失败、跳过清单与各仓 `reward`）
 - `logs/<翻译对>/<仓库>/plan.json`：全仓测试分批结果
 - `logs/<翻译对>/<仓库>/assembly/round_NNN/target_project/`：每批组装出的累计公测文件
 - `logs/<翻译对>/<仓库>/batch_NNN/`：每批的 `assembly.json`（组装清单）、`mapping.json`（映射结果）、`source_ranges.json`（源码范围）、翻译请求/回复、测试报告与运行摘要
+- `logs/<翻译对>/<仓库>/harbor_verifier/`：全批次结束后的 Harbor 私测验收日志与产物（`verifier/reward.txt`、`reward.json`、`report.json`、`effective_fix.patch`、`public_test_output.log`、`private_test_output.log`）
 
 ---
 
@@ -303,7 +310,7 @@ source_bundle = locator.extract_source(
 ### 端到端主流程
 
 ```text
-准备隔离工作区（复制 source_project 与 target_project，忽略 .codegraph）
+校验 task.toml 与隔离工作区（仅复制 environment/source_project 与 environment/target_project，绝不接触 tests/）
   │
   ▼
 [1] 测试分批（plan_tests）────────► 校验全用例覆盖、无重复、无跨批前向依赖（失败最多反馈修正 2 次）
@@ -318,11 +325,14 @@ source_bundle = locator.extract_source(
   │     └─ 无确认源函数 & 已有已发布译文 ────────────► 复用前批译文直接进入累计公测验证（reuse_previous）
   ├─► [4] 源码与依赖获取 ──────────► 三元 key 匹配 + CodeGraph 调用链与原文导入追踪 + 快照校验
   │                                  输出：batch_NNN/source_ranges.json
-  ├─► [5] 批次翻译与合同校验 ──────► 生成构建配置与目标依赖上下文 -> LLM 翻译 -> 路径/布局/语法安全校验（最多修正 2 次）
+  ├─► [5] 批次翻译与合同校验 ──────► 继承真实构建配置、初始脚手架与目标依赖上下文 -> LLM 增量输出 create_files/edits -> 路径/布局/语法安全校验（最多修正 2 次）
   │                                  输出：batch_NNN/translation_request.json 与 translation_response.json
-  ├─► [6] 编译探测与诊断修复 ──────► Docker probe 只编译/收集本批累计公测；有错则触发 translate_repair（最多 2 轮）
-  ├─► [7] Docker 累计公测验收 ─────► 运行第 1..batch 批全部公测用例；若复用前批失败且无诊断可修则回退推迟，否则带诊断修正（最多 2 轮）
+  ├─► [6] 离线编译探测与修复 ──────► 在对应语言 repo-trans-base-* 镜像（--network none）中 probe；有错则触发 translate_repair（最多 2 轮）
+  ├─► [7] 离线累计公测验收 ────────► 运行第 1..batch 批全部公测用例；若复用前批失败且无诊断可修则回退推迟，否则带诊断修正（最多 2 轮）
   └─► [8] 发布正式目标工程 ────────► 仅在累计公测全部通过后，覆盖发布到 workspace/.../target_project/，记录已实现源符号
+  │
+  ▼
+[9] Harbor 私测验收 ─────────────► 全批次结束后在离线容器执行 tests/test.sh（防作弊还原 + 私测），结果不回喂 LLM
 ```
 
 ### 各阶段逻辑、核验机制与失败重试
@@ -374,7 +384,7 @@ source_bundle = locator.extract_source(
   - 严格限制产出文件路径落在目标语言允许的源码布局内（`SOURCE_LAYOUTS`），禁止越界写路径、禁止覆盖本批公测文件或写入构建配置/测试目录
   - 对产出源码执行基础语法与文本字节校验，不通过时触发 `request_with_feedback`（`max_retries=2`）要求模型重写
 - **编译探测与累计公测修复循环（`MAX_REPAIR_ROUNDS = 2`）**：
-  - 翻译写入候选工程后，先在 Docker 容器 `localization-test:latest` 中执行 `probe_compilation`（仅编译或 pytest 收集）；若产生编译/收集诊断且未达修复上限，立即把诊断信息传给 `translate_repair` 进行针对性修正
+  - 翻译写入候选工程后，先在任务 `task.toml` 指定的离线基础镜像（`--network none`）中执行 `probe_compilation`（仅编译或 pytest 收集）；若产生编译/收集诊断且未达修复上限，立即把诊断信息传给 `translate_repair` 进行针对性修正
   - 探测通过后执行 `run_target_tests` 运行第 `1..k` 批全部累计公测；若测试失败且提取到可修复诊断（或复用前批在末批带诊断失败），同样触发 `translate_repair`（累计最多 `2` 轮修复）
   - 中间批若走 `reuse_previous` 复用前批译文运行累计公测失败且无诊断可修，不会直接判全仓失败，而是降级为 `defer_reuse_failure`，将该批用例顺延到下一批一并重新映射和翻译
 - **原子发布策略**：只有当本批**累计公测全部通过**后，`publish_project` 才会把候选工程覆盖发布到正式 `target_project/`；若某批最终失败，已通过的前序正式工程完整保留，失败现场与报告全部留存在 `batch_NNN/` 中
