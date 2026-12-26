@@ -18,7 +18,7 @@ SKIP_DIRS = {
     "__pycache__", ".git", ".pytest_cache", ".mypy_cache",
     ".idea", ".vscode", ".codegraph", "bin", "obj", "build", "target",
 }
-SKIP_FILES = {".DS_Store"}
+SKIP_FILES = {".DS_Store", "project_structure.txt"}
 EXTRA_SKIP_FILES = {
     "Java_to_C#/aegis1980_WifiHotSpot": {
         "HotSpotManager.cs",
@@ -50,7 +50,7 @@ LANG_SPECS: dict[str, LangSpec] = {
         slug="python",
         base_image="repo-trans-base-python:latest",
         config_file="pytest.ini",
-        restore_paths=("project_structure.txt", "run_tests.sh", "pytest.ini", "requirements.txt"),
+        restore_paths=("run_tests.sh", "pytest.ini", "requirements.txt"),
         agent_timeout=900.0,
         verifier_timeout=180.0,
     ),
@@ -58,7 +58,7 @@ LANG_SPECS: dict[str, LangSpec] = {
         slug="java",
         base_image="repo-trans-base-java:latest",
         config_file="pom.xml",
-        restore_paths=("project_structure.txt", "run_tests.sh", "pom.xml"),
+        restore_paths=("run_tests.sh", "pom.xml"),
         agent_timeout=900.0,
         verifier_timeout=240.0,
     ),
@@ -66,7 +66,7 @@ LANG_SPECS: dict[str, LangSpec] = {
         slug="csharp",
         base_image="repo-trans-base-csharp:latest",
         config_file="TargetTests.csproj",
-        restore_paths=("project_structure.txt", "run_tests.sh", "TargetTests.csproj"),
+        restore_paths=("run_tests.sh", "TargetTests.csproj"),
         agent_timeout=900.0,
         verifier_timeout=240.0,
     ),
@@ -74,7 +74,7 @@ LANG_SPECS: dict[str, LangSpec] = {
         slug="cpp",
         base_image="repo-trans-base-cpp:latest",
         config_file="CMakeLists.txt",
-        restore_paths=("project_structure.txt", "run_tests.sh", "CMakeLists.txt"),
+        restore_paths=("run_tests.sh", "CMakeLists.txt"),
         agent_timeout=900.0,
         verifier_timeout=240.0,
     ),
@@ -82,7 +82,7 @@ LANG_SPECS: dict[str, LangSpec] = {
         slug="rust",
         base_image="repo-trans-base-rust:latest",
         config_file="Cargo.toml",
-        restore_paths=("project_structure.txt", "run_tests.sh", "Cargo.toml", "Cargo.lock"),
+        restore_paths=("run_tests.sh", "Cargo.toml", "Cargo.lock"),
         agent_timeout=900.0,
         verifier_timeout=240.0,
     ),
@@ -629,23 +629,17 @@ timeout_sec = {spec.agent_timeout}
 
 [verifier]
 timeout_sec = {spec.verifier_timeout}
+
+[environment]
+cpus = 2
+memory_mb = 4096
+storage_mb = 10240
 """
     write_lf(task_dir / "task.toml", task_toml)
 
     # 6. Write instruction.md
     pub_hint = ", ".join(f"`{r}`" for r in pub_rels) if pub_rels else "`public_tests`"
-    instruction = f"""Your task is to translate the {src_lang} repository in `/workspace/source_project` into {target_lang} inside `/workspace/target_project`.
-
-## Workspace Layout
-- `/workspace/source_project`: Read-only reference {src_lang} repository.
-- `/workspace/target_project`: Target {target_lang} workspace containing `project_structure.txt`, build configuration, `run_tests.sh`, and public tests under {pub_hint}.
-
-## Instructions
-1. Read `/workspace/target_project/project_structure.txt` and `/workspace/source_project` to understand the required target module layout and behavior.
-2. Implement the {target_lang} source code in `/workspace/target_project` according to `project_structure.txt`.
-3. Run `bash ./run_tests.sh` inside `/workspace/target_project` to verify your implementation against the public tests.
-4. Do not modify or delete `project_structure.txt`, `run_tests.sh`, build configuration files, or files under {pub_hint}; they will be restored before final grading against the held-out private test suite.
-"""
+    instruction = render_instruction(src_lang, target_lang, spec.config_file, pub_hint)
     write_lf(task_dir / "instruction.md", instruction)
 
     # 7. Write environment/Dockerfile
@@ -673,6 +667,22 @@ RUN sed -i 's/\\r$//' run_tests.sh && chmod +x run_tests.sh \\
     write_lf(tests_dir / "test.sh", test_sh, executable=True)
 
     return task_dir
+
+
+def render_instruction(src_lang: str, target_lang: str, config_file: str, pub_hint: str) -> str:
+    """Render Harbor instruction.md referencing real build config and public tests."""
+    return f"""Your task is to translate the {src_lang} repository in `/workspace/source_project` into {target_lang} inside `/workspace/target_project`.
+
+## Workspace Layout
+- `/workspace/source_project`: Read-only reference {src_lang} repository.
+- `/workspace/target_project`: Target {target_lang} workspace containing build configuration (`{config_file}`), `run_tests.sh`, and public tests under {pub_hint}.
+
+## Instructions
+1. Inspect `/workspace/source_project`, `/workspace/target_project/{config_file}`, and the public tests under {pub_hint} to understand the required target module layout, package/namespace conventions, dependencies, and API behavior.
+2. Implement the {target_lang} source code in `/workspace/target_project` without creating or modifying build, packaging, script, or test files.
+3. Run `bash ./run_tests.sh` inside `/workspace/target_project` to verify your implementation against the public tests.
+4. Do not modify or delete `run_tests.sh`, build configuration files, or files under {pub_hint}; they will be restored before final grading against the held-out private test suite.
+"""
 
 
 def write_manifests(out_root: Path, built: list[tuple[str, str, Path]]) -> None:

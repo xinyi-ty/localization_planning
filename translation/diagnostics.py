@@ -20,6 +20,7 @@ DIAGNOSTIC_PATTERNS = {
     "C++": (
         re.compile(r"^.*:\d+:\d+:\s+(?:fatal )?error:.*$"),
         re.compile(r"^.*\b(?:error|note):.*$"),
+        re.compile(r"^.*\b(?:undefined reference to|multiple definition of)\b.*$"),
     ),
     "Rust": (
         re.compile(r"^error(?:\[E\d+\])?:.*$"),

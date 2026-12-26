@@ -44,11 +44,20 @@ def load_model_settings(env_file=None):
     max_tokens = int(values['LLM_MAX_OUTPUT_TOKENS'])
     if not math.isfinite(timeout) or timeout <= 0 or not math.isfinite(temperature) or not 0 <= temperature <= 2 or max_tokens <= 0:
         raise ValueError('LLM超时、温度或输出Token上限不合法')
+    raw_top_p = values.get('LLM_TOP_P')
+    top_p = float(raw_top_p) if isinstance(raw_top_p, str) and raw_top_p.strip() else None
+    if top_p is not None and (not math.isfinite(top_p) or not 0 < top_p <= 1):
+        raise ValueError('LLM_TOP_P须在(0, 1]范围内')
+    raw_pp = values.get('LLM_PRESENCE_PENALTY')
+    presence_penalty = float(raw_pp) if isinstance(raw_pp, str) and raw_pp.strip() else None
+    if presence_penalty is not None and (not math.isfinite(presence_penalty) or not -2 <= presence_penalty <= 2):
+        raise ValueError('LLM_PRESENCE_PENALTY须在[-2, 2]范围内')
     thinking = values.get('LLM_THINKING')
     if thinking and thinking not in {'enabled', 'disabled'}:
         raise ValueError('LLM_THINKING只支持enabled或disabled')
     return {'endpoint': endpoint, 'model': model, 'key': key, 'timeout': timeout,
-            'temperature': temperature, 'max_tokens': max_tokens, 'thinking': thinking}
+            'temperature': temperature, 'max_tokens': max_tokens, 'thinking': thinking,
+            'top_p': top_p, 'presence_penalty': presence_penalty}
 
 
 def _call_model(messages):
@@ -56,6 +65,10 @@ def _call_model(messages):
     settings = load_model_settings()
     payload = {'model': settings['model'], 'messages': messages,
                'temperature': settings['temperature'], 'max_tokens': settings['max_tokens']}
+    if settings['top_p'] is not None:
+        payload['top_p'] = settings['top_p']
+    if settings['presence_penalty'] is not None:
+        payload['presence_penalty'] = settings['presence_penalty']
     if settings['thinking']:
         payload['thinking'] = {'type': settings['thinking']}
     body = json.dumps(payload).encode()

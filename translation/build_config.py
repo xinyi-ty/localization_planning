@@ -90,8 +90,4 @@ def prepare_target_test_config(
         entry_path.write_text(batch_entry, encoding="utf-8", newline="")
         prompt_files["tests/public_batch.rs"] = batch_entry
 
-    structure_file = original_tests / "project_structure.txt"
-    if structure_file.is_file():
-        prompt_files["project_structure.txt"] = structure_file.read_text(encoding="utf-8", errors="replace")
-
     return prompt_files

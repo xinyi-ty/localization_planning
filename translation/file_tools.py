@@ -44,13 +44,20 @@ def _validate_source_path(name: str, project: Path, language: str) -> Path:
     path = PurePosixPath(name)
     if (path.is_absolute() or path.as_posix() != name
             or any(part.startswith(".") for part in path.parts)
-            or any(char in name for char in "\\:\0")
-            or path.parts[0] in READONLY_DIRS):
+            or any(char in name for char in "\\:\0")):
         raise ValueError(f"业务源码路径不符合 {language} 工程布局：{name!r}")
+    if path.parts[0] in READONLY_DIRS:
+        raise ReplyFormatError(
+            f"禁止创建或修改只读测试目录 {sorted(READONLY_DIRS)} 下的文件，请仅输出 {language} 业务源码：{name!r}"
+        )
     if not any(path.is_relative_to(root) and path.suffix in suffixes
                for root, suffixes in SOURCE_LAYOUTS[language].items()):
+        layout_desc = "；".join(
+            f"{root} 下仅允许 {sorted(suffixes)}"
+            for root, suffixes in sorted(SOURCE_LAYOUTS[language].items())
+        )
         raise ReplyFormatError(
-            f"业务源码路径不符合 {language} 工程布局，须位于 {sorted(SOURCE_LAYOUTS[language])} 下：{name!r}"
+            f"业务源码路径不符合 {language} 工程布局（{layout_desc}；禁止创建或修改 CMakeLists.txt、pom.xml、Cargo.toml、.csproj 等构建、脚本或测试文件）：{name!r}"
         )
     target = project / path
     if (not target.resolve().is_relative_to(project)
