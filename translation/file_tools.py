@@ -1,17 +1,16 @@
 """Sandboxed create_file and search/replace edit_file helpers for incremental translation."""
-from pathlib import Path, PurePosixPath
+
 import re
+from pathlib import Path, PurePosixPath
 
 from localization.llm import ReplyFormatError
-
 
 # Allowed production source layouts matching build configurations. Python modules may live at root or in packages.
 SOURCE_LAYOUTS = {
     "Python": {".": {".py"}},
     "Java": {"src/main/java": {".java"}},
     "C#": {"src": {".cs"}},
-    "C++": {"src": {".cpp", ".cc", ".cxx", ".h", ".hpp", ".hh", ".hxx"},
-            "include": {".h", ".hpp", ".hh", ".hxx"}},
+    "C++": {"src": {".cpp", ".cc", ".cxx", ".h", ".hpp", ".hh", ".hxx"}, "include": {".h", ".hpp", ".hh", ".hxx"}},
     "Rust": {"src": {".rs"}},
 }
 
@@ -42,20 +41,23 @@ def _validate_source_path(name: str, project: Path, language: str) -> Path:
     if not isinstance(name, str) or not name:
         raise ReplyFormatError(f"Business source path must be a non-empty string: {name!r}")
     path = PurePosixPath(name)
-    if (path.is_absolute() or path.as_posix() != name
-            or any(part.startswith(".") for part in path.parts)
-            or any(char in name for char in "\\:\0")):
+    if (
+        path.is_absolute()
+        or path.as_posix() != name
+        or any(part.startswith(".") for part in path.parts)
+        or any(char in name for char in "\\:\0")
+    ):
         raise ValueError(f"Business source path violates {language} project layout: {name!r}")
     if path.parts[0] in READONLY_DIRS:
         raise ReplyFormatError(
             f"Creating or editing files under read-only test directories {sorted(READONLY_DIRS)} "
             f"is forbidden; output only {language} business source files: {name!r}"
         )
-    if not any(path.is_relative_to(root) and path.suffix in suffixes
-               for root, suffixes in SOURCE_LAYOUTS[language].items()):
+    if not any(
+        path.is_relative_to(root) and path.suffix in suffixes for root, suffixes in SOURCE_LAYOUTS[language].items()
+    ):
         layout_desc = "; ".join(
-            f"{root}: {sorted(suffixes)}"
-            for root, suffixes in sorted(SOURCE_LAYOUTS[language].items())
+            f"{root}: {sorted(suffixes)}" for root, suffixes in sorted(SOURCE_LAYOUTS[language].items())
         )
         raise ReplyFormatError(
             f"Business source path violates {language} production layout ({layout_desc}; "
@@ -63,9 +65,11 @@ def _validate_source_path(name: str, project: Path, language: str) -> Path:
             f"pom.xml, Cargo.toml, or .csproj): {name!r}"
         )
     target = project / path
-    if (not target.resolve().is_relative_to(project)
-            or target.is_symlink()
-            or any(parent.is_file() for parent in target.parents if parent != project)):
+    if (
+        not target.resolve().is_relative_to(project)
+        or target.is_symlink()
+        or any(parent.is_file() for parent in target.parents if parent != project)
+    ):
         raise ValueError(f"Business source path conflicts with existing project or batch outputs: {name!r}")
     return target
 
@@ -125,12 +129,11 @@ def _apply_single_edit(name: str, content: str, search: str, replace: str) -> st
     stripped_content = [line.rstrip() for line in content_lines]
     stripped_search = [line.rstrip() for line in search_lines]
     width = len(stripped_search)
-    hits = [i for i in range(len(stripped_content) - width + 1)
-            if stripped_content[i:i + width] == stripped_search]
+    hits = [i for i in range(len(stripped_content) - width + 1) if stripped_content[i : i + width] == stripped_search]
     if len(hits) == 1:
         idx = hits[0]
         replace_lines = replace.replace("\r\n", "\n").split("\n")
-        merged = content_lines[:idx] + replace_lines + content_lines[idx + width:]
+        merged = content_lines[:idx] + replace_lines + content_lines[idx + width :]
         return newline.join(merged)
     if len(hits) > 1:
         hit_lines = ", ".join(str(idx + 1) for idx in hits)

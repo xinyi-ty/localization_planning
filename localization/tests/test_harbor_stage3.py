@@ -17,7 +17,9 @@ def test_stage_business_overlay_filters_readonly_and_build_files(tmp_path: Path)
     (translated / "tests" / "public_tests" / "t.rs").write_text("#[test] fn a() {}\n", encoding="utf-8")
 
     staged = _stage_business_overlay(
-        translated, overlay, "Rust",
+        translated,
+        overlay,
+        "Rust",
         {"src/lib.rs", "Cargo.toml", "tests/public_batch.rs", "tests/public_tests/t.rs"},
     )
     assert staged == ["src/lib.rs"]
@@ -73,7 +75,10 @@ def test_run_harbor_verifier_offline_reward_zero_and_one(tmp_path: Path) -> None
     good_translated.mkdir()
     (good_translated / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
     res_one = run_harbor_verifier(
-        task, good_translated, tmp_path / "logs_one", business_files={"calc.py"},
+        task,
+        good_translated,
+        tmp_path / "logs_one",
+        business_files={"calc.py"},
     )
     assert res_one["reward"] == 1.0
     assert res_one["passed"] is True

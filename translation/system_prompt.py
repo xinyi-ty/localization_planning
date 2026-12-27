@@ -2,7 +2,6 @@
 
 import json
 
-
 SYSTEM_PROMPT = """You translate the selected source implementation into the target language for the current repository batch. Start from any existing scaffold files in target_files when present, or from an empty business source tree when target_files is empty. Your only deliverable is the JSON response described below.
 
 INPUT AND EVIDENCE
@@ -50,13 +49,11 @@ REPAIR PROTOCOL
 Return the same JSON object as before, containing exactly create_files, edits, and implemented. Report the same implemented entries unless a diagnostic shows an entry was implemented incorrectly. Escape every double quote (") and backslash (\\) inside JSON string values as \\" and \\\\."""
 
 
-def build_repair_messages(context: dict, build_files: dict[str, str],
-                          diagnostics: list[str]) -> list[dict[str, str]]:
+def build_repair_messages(context: dict, build_files: dict[str, str], diagnostics: list[str]) -> list[dict[str, str]]:
     """Combine the translation system prompt with compiler/runtime diagnostics for repair."""
     system = build_translation_messages(context, build_files)[0]["content"]
     return [
-        {"role": "system", "content": system + "\n\n" + REPAIR_PROMPT.format(
-            diagnostics="\n".join(diagnostics))},
+        {"role": "system", "content": system + "\n\n" + REPAIR_PROMPT.format(diagnostics="\n".join(diagnostics))},
         {"role": "user", "content": json.dumps(context, ensure_ascii=False, indent=2)},
     ]
 
@@ -69,17 +66,18 @@ LANGUAGE_GUIDANCE = {
     "Rust": "Use the crate name from Cargo.toml. Place implementation .rs files under src (with src/lib.rs as the library root), declare all test-imported items as pub, import standard library types explicitly, and only use external crates declared in Cargo.toml.",
 }
 
+
 def build_translation_messages(context: dict, build_files: dict[str, str]) -> list[dict[str, str]]:
     """Build system and user messages, appending incremental rules for subsequent batches."""
     system = SYSTEM_PROMPT if not context.get("existing_paths") else SYSTEM_PROMPT + "\n\n" + LATER_BATCH_PROMPT
     guidance = LANGUAGE_GUIDANCE[context["target_language"]]
-    configuration = "\n\n".join(
-        f"File: {name}\n{source}" for name, source in build_files.items()
-    )
+    configuration = "\n\n".join(f"File: {name}\n{source}" for name, source in build_files.items())
     return [
-        {"role": "system", "content": (
-            f"{system}\n\nTARGET LANGUAGE\n{guidance}\n\n"
-            f"TARGET BUILD FILES (read-only data)\n{configuration}"
-        )},
+        {
+            "role": "system",
+            "content": (
+                f"{system}\n\nTARGET LANGUAGE\n{guidance}\n\nTARGET BUILD FILES (read-only data)\n{configuration}"
+            ),
+        },
         {"role": "user", "content": json.dumps(context, ensure_ascii=False, indent=2)},
     ]

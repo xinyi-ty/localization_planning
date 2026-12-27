@@ -1,17 +1,24 @@
 """Translate a repository batch by batch and run cumulative offline Docker tests."""
 
 import argparse
-from collections.abc import Callable
-from dataclasses import dataclass
 import json
 import logging
-from pathlib import Path
 import shutil
 import sys
 import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
 
 from localization import Localization, llm
-from localization.config import PAIRS, list_harbor_repositories, load_config, load_harbor_task, pair_name, public_directories
+from localization.config import (
+    PAIRS,
+    list_harbor_repositories,
+    load_config,
+    load_harbor_task,
+    pair_name,
+    public_directories,
+)
 from localization.llm import load_model_settings
 
 from .build_config import prepare_target_test_config
@@ -48,8 +55,10 @@ def _configure_logging() -> None:
         pkg_logger = logging.getLogger(name)
         pkg_logger.setLevel(level)
         pkg_logger.propagate = False
-        if not any(isinstance(h, logging.StreamHandler) and getattr(h, "stream", None) is sys.stderr
-                   for h in pkg_logger.handlers):
+        if not any(
+            isinstance(h, logging.StreamHandler) and getattr(h, "stream", None) is sys.stderr
+            for h in pkg_logger.handlers
+        ):
             handler = logging.StreamHandler(sys.stderr)
             handler.setLevel(level)
             handler.setFormatter(fmt)
@@ -101,9 +110,14 @@ def _locate_batch_work(
 ) -> dict | None:
     """Map tests and extract source slices; fail on final batch if no entries exist."""
     functions = locator.map_tests(repo_name, {number: effective_new_cases})[number]
-    write_summary(batch_logs / "mapping.json", {
-        "batch": number, "cases": effective_new_cases, "functions": functions,
-    })
+    write_summary(
+        batch_logs / "mapping.json",
+        {
+            "batch": number,
+            "cases": effective_new_cases,
+            "functions": functions,
+        },
+    )
     if functions:
         ranges = locator.extract_source(repo_name, functions)
         write_summary(batch_logs / "source_ranges.json", ranges)
@@ -111,10 +125,13 @@ def _locate_batch_work(
             raise ValueError(f"{repo_name} batch {number} source extraction returned no entry units")
         return {"source_functions": functions, "source_ranges": ranges}
     if last_passed_batch is None and number == last_batch:
-        raise ValueError(f"{repo_name} batch {number} mapping returned no source functions with no prior passing translation")
+        raise ValueError(
+            f"{repo_name} batch {number} mapping returned no source functions with no prior passing translation"
+        )
     if last_passed_batch is not None:
-        batch_summary.update(mode="reuse_previous", mapping="no_confirmed_functions",
-                             generated_files=[], implemented=[])
+        batch_summary.update(
+            mode="reuse_previous", mapping="no_confirmed_functions", generated_files=[], implemented=[]
+        )
     return None
 
 
@@ -142,13 +159,22 @@ def _verify_and_repair_batch(
     while True:
         if has_translation or repair_round > 0:
             set_phase("compile_probe")
-            diagnostics = probe_compilation(locator.target, cumulative_cases, candidate, batch_logs, base_image=base_image)
+            diagnostics = probe_compilation(
+                locator.target, cumulative_cases, candidate, batch_logs, base_image=base_image
+            )
             if diagnostics and repair_round < MAX_REPAIR_ROUNDS:
                 repair_round += 1
                 set_phase(f"repair_compile_{repair_round}")
                 translation = translate_repair(
-                    batch_input, candidate, test_paths, build_files, batch_logs,
-                    published, target_dependencies, diagnostics, repair_round,
+                    batch_input,
+                    candidate,
+                    test_paths,
+                    build_files,
+                    batch_logs,
+                    published,
+                    target_dependencies,
+                    diagnostics,
+                    repair_round,
                 )
                 batch_summary["repairs"] = batch_summary.get("repairs", 0) + 1
                 batch_summary.update(translation)
@@ -157,8 +183,13 @@ def _verify_and_repair_batch(
         set_phase("public_tests")
         try:
             return run_target_tests(
-                locator.target, cumulative_cases, paths.original_tests, candidate,
-                batch_logs, locator.graph, base_image=base_image,
+                locator.target,
+                cumulative_cases,
+                paths.original_tests,
+                candidate,
+                batch_logs,
+                locator.graph,
+                base_image=base_image,
             ), None
         except RuntimeError as exc:
             if not has_translation:
@@ -171,8 +202,15 @@ def _verify_and_repair_batch(
             repair_round += 1
             set_phase(f"repair_tests_{repair_round}")
             translation = translate_repair(
-                batch_input, candidate, test_paths, build_files, batch_logs,
-                published, target_dependencies, diagnostics, repair_round,
+                batch_input,
+                candidate,
+                test_paths,
+                build_files,
+                batch_logs,
+                published,
+                target_dependencies,
+                diagnostics,
+                repair_round,
             )
             batch_summary["repairs"] = batch_summary.get("repairs", 0) + 1
             batch_summary.update(translation)
@@ -216,7 +254,12 @@ def run_repository(config: dict) -> dict:
                 original_tests=work_repo / target_directory,
                 target=work_repo / "target_project",
             )
-            summary.update(repository=repo_name, translation_pair=pair, base_image=task.base_image, target_project=str(paths.target))
+            summary.update(
+                repository=repo_name,
+                translation_pair=pair,
+                base_image=task.base_image,
+                target_project=str(paths.target),
+            )
 
             # Attach one unified INFO file handler (run.log) to both translation and localization loggers.
             loc_logger = logging.getLogger("localization")
@@ -284,9 +327,14 @@ def run_repository(config: dict) -> dict:
                     if round_number != number:
                         raise RuntimeError(f"Assembly round {round_number} does not match batch {number}")
                     assembled = assembly / f"round_{number:03d}" / "target_project"
-                    write_summary(batch_logs / "assembly.json", {
-                        "round": number, "directory": str(assembled), "files": [str(f) for f in assembled_files],
-                    })
+                    write_summary(
+                        batch_logs / "assembly.json",
+                        {
+                            "round": number,
+                            "directory": str(assembled),
+                            "files": [str(f) for f in assembled_files],
+                        },
+                    )
 
                     phase = "mapping_and_extract"
                     cumulative_cases.extend(new_cases)
@@ -296,15 +344,29 @@ def run_repository(config: dict) -> dict:
                     if pending_cases:
                         batch_summary["remapped_pending_cases"] = len(pending_cases)
                     located = _locate_batch_work(
-                        locator, repo_name, number, effective_new_cases,
-                        summary["last_passed_batch"], last_batch, batch_summary, batch_logs,
+                        locator,
+                        repo_name,
+                        number,
+                        effective_new_cases,
+                        summary["last_passed_batch"],
+                        last_batch,
+                        batch_summary,
+                        batch_logs,
                     )
                     if located is None and summary["last_passed_batch"] is None:
-                        logger.info("[%s] Batch %d/%d deferred (no confirmed mapping yet)",
-                                    repo_name, number, total_batches)
+                        logger.info(
+                            "[%s] Batch %d/%d deferred (no confirmed mapping yet)", repo_name, number, total_batches
+                        )
                         _record_deferred_batch(
-                            new_cases, pending_cases, batch_summary, summary, batch_logs, logs,
-                            number, phase, "defer_until_first_mapping",
+                            new_cases,
+                            pending_cases,
+                            batch_summary,
+                            summary,
+                            batch_logs,
+                            logs,
+                            number,
+                            phase,
+                            "defer_until_first_mapping",
                             _run_metrics(batch_started, active_batch_usage, 0),
                         )
                         batch_usage = None
@@ -313,12 +375,19 @@ def run_repository(config: dict) -> dict:
                     phase = "prepare_candidate"
                     candidate = batch_logs / "target_project"
                     test_paths = prepare_candidate(
-                        assembled, assembled_files, candidate, paths.target, published.files,
+                        assembled,
+                        assembled_files,
+                        candidate,
+                        paths.target,
+                        published.files,
                     )
 
                     phase = "build_config"
                     build_files = prepare_target_test_config(
-                        locator.target, cumulative_cases, candidate, original_tests=paths.original_tests,
+                        locator.target,
+                        cumulative_cases,
+                        candidate,
+                        original_tests=paths.original_tests,
                     )
                     batch_summary["build_config"] = {"files": list(build_files)}
                     batch_input: dict | None = None
@@ -327,10 +396,16 @@ def run_repository(config: dict) -> dict:
                         phase = "target_dependencies"
                         target_dependencies = (
                             find_target_dependencies(
-                                locator.graph, locator.target, paths.original_tests, candidate,
-                                effective_new_cases, test_paths, published.files,
+                                locator.graph,
+                                locator.target,
+                                paths.original_tests,
+                                candidate,
+                                effective_new_cases,
+                                test_paths,
+                                published.files,
                             )
-                            if summary["last_passed_batch"] is not None else []
+                            if summary["last_passed_batch"] is not None
+                            else []
                         )
 
                         # Graph index is transient candidate data; keep test reports in batch logs.
@@ -340,30 +415,58 @@ def run_repository(config: dict) -> dict:
 
                         phase = "translation"
                         batch_input = {
-                            "repository": repo_name, "batch": number, "source_root": paths.source,
-                            "source_language": locator.source, "target_language": locator.target,
-                            "new_cases": effective_new_cases, **located,
+                            "repository": repo_name,
+                            "batch": number,
+                            "source_root": paths.source,
+                            "source_language": locator.source,
+                            "target_language": locator.target,
+                            "new_cases": effective_new_cases,
+                            **located,
                         }
                         translation = translate_batch(
-                            batch_input, candidate, test_paths, build_files, batch_logs,
-                            published, target_dependencies,
+                            batch_input,
+                            candidate,
+                            test_paths,
+                            build_files,
+                            batch_logs,
+                            published,
+                            target_dependencies,
                         )
                         batch_summary.update(translation)
 
                     tested, deferred_reuse = _verify_and_repair_batch(
-                        locator, paths, number, last_batch, cumulative_cases,
-                        candidate, test_paths, build_files, batch_logs, published,
-                        batch_input, target_dependencies, batch_summary, _set_phase,
+                        locator,
+                        paths,
+                        number,
+                        last_batch,
+                        cumulative_cases,
+                        candidate,
+                        test_paths,
+                        build_files,
+                        batch_logs,
+                        published,
+                        batch_input,
+                        target_dependencies,
+                        batch_summary,
+                        _set_phase,
                         base_image=task.base_image,
                     )
                     repairs = int(batch_summary.get("repairs", 0))
                     total_repair_rounds += repairs
                     if deferred_reuse is not None:
-                        logger.info("[%s] Batch %d/%d deferred (reuse_previous failed)",
-                                    repo_name, number, total_batches)
+                        logger.info(
+                            "[%s] Batch %d/%d deferred (reuse_previous failed)", repo_name, number, total_batches
+                        )
                         _record_deferred_batch(
-                            new_cases, pending_cases, batch_summary, summary, batch_logs, logs,
-                            number, phase, "defer_reuse_failure",
+                            new_cases,
+                            pending_cases,
+                            batch_summary,
+                            summary,
+                            batch_logs,
+                            logs,
+                            number,
+                            phase,
+                            "defer_reuse_failure",
                             _run_metrics(batch_started, active_batch_usage, repairs),
                             {"reuse_error": deferred_reuse},
                         )
@@ -372,8 +475,13 @@ def run_repository(config: dict) -> dict:
                     batch_summary.update(tested)
 
                     phase = "publish"
-                    logger.info("[%s] Batch %d/%d passed (%d test instances)",
-                                repo_name, number, total_batches, tested.get("passed_instances", 0))
+                    logger.info(
+                        "[%s] Batch %d/%d passed (%d test instances)",
+                        repo_name,
+                        number,
+                        total_batches,
+                        tested.get("passed_instances", 0),
+                    )
                     previous = batch_logs / "previous_target_project"
                     publish_project(candidate, paths.target, previous)
                     pending_cases.clear()
@@ -382,9 +490,15 @@ def run_repository(config: dict) -> dict:
 
                     phase = "save_batch_summary"
                     batch_metrics = _run_metrics(batch_started, active_batch_usage, repairs)
-                    write_summary(batch_logs / "summary.json", {
-                        **batch_summary, "status": "passed", "stage": "completed", "metrics": batch_metrics,
-                    })
+                    write_summary(
+                        batch_logs / "summary.json",
+                        {
+                            **batch_summary,
+                            "status": "passed",
+                            "stage": "completed",
+                            "metrics": batch_metrics,
+                        },
+                    )
                     summary["batches"][number] = "passed"
                     write_summary(logs / "summary.json", summary)
                     batch_usage = None
@@ -398,14 +512,19 @@ def run_repository(config: dict) -> dict:
             number, batch_logs = None, None
             phase = "harbor_verification"
             harbor_result = run_harbor_verifier(
-                task, paths.target, logs, business_files=published.files,
+                task,
+                paths.target,
+                logs,
+                business_files=published.files,
             )
             summary["harbor_verification"] = harbor_result
             repo_metrics = _run_metrics(repo_started, repo_usage, total_repair_rounds)
             logger.info(
                 "[%s] Harbor private verification finished: reward=%s (elapsed=%.1fs, tokens=%d)",
-                repo_name, harbor_result["reward"],
-                repo_metrics["elapsed_seconds"], repo_metrics["llm"]["total_tokens"],
+                repo_name,
+                harbor_result["reward"],
+                repo_metrics["elapsed_seconds"],
+                repo_metrics["llm"]["total_tokens"],
             )
 
             # 5. Keep assembly artifacts for error analysis and write final repository summary.
@@ -432,11 +551,16 @@ def run_repository(config: dict) -> dict:
                 try:
                     if batch_failed and batch_logs is not None and batch_logs.is_dir():
                         fail_batch_summary = {
-                            **batch_summary, "status": "failed", "stage": phase, "error": error,
+                            **batch_summary,
+                            "status": "failed",
+                            "stage": phase,
+                            "error": error,
                         }
                         if batch_usage is not None:
                             fail_batch_summary["metrics"] = _run_metrics(
-                                batch_started, batch_usage, int(batch_summary.get("repairs", 0)),
+                                batch_started,
+                                batch_usage,
+                                int(batch_summary.get("repairs", 0)),
                             )
                         write_summary(batch_logs / "summary.json", fail_batch_summary)
                     write_summary(logs / "summary.json", summary)
@@ -474,10 +598,14 @@ def resolve_repositories(config: dict) -> tuple[str, str, list[str], list[str]]:
         candidates = list_harbor_repositories(dataset_root, pair)
     else:
         projects = dataset.get("projects")
-        if not isinstance(projects, list) or not projects or any(
-            not isinstance(name, str) or not name.strip() for name in projects
+        if (
+            not isinstance(projects, list)
+            or not projects
+            or any(not isinstance(name, str) or not name.strip() for name in projects)
         ):
-            raise ValueError("dataset.projects must be a non-empty list of repository names when dataset.all_projects is false")
+            raise ValueError(
+                "dataset.projects must be a non-empty list of repository names when dataset.all_projects is false"
+            )
         candidates = list(dict.fromkeys(name.strip() for name in projects))
 
     model = _model_dir_name()
@@ -529,7 +657,7 @@ def run_repositories(config: dict) -> dict:
         repo_started = time.perf_counter()
         try:
             repo_summary = run_repository(repo_config)
-        except Exception as exc:  # noqa: BLE001 - isolate single-repo failures in batch runs
+        except Exception as exc:  # Isolate single-repo failures in batch runs.
             logger.error("[%d/%d] Repository %s failed: %s", index, total, repo_name, exc)
             failed.append(repo_name)
             results[repo_name] = {
@@ -556,9 +684,15 @@ def run_repositories(config: dict) -> dict:
     }
     logs_pair.mkdir(parents=True, exist_ok=True)
     write_summary(logs_pair / "run_summary.json", summary)
-    logger.info("[%s] Finished pair run: passed=%d failed=%d skipped=%d (elapsed=%.1fs, tokens=%d)",
-                pair, len(passed), len(failed), len(skipped),
-                summary["metrics"]["elapsed_seconds"], summary["metrics"]["total_tokens"])
+    logger.info(
+        "[%s] Finished pair run: passed=%d failed=%d skipped=%d (elapsed=%.1fs, tokens=%d)",
+        pair,
+        len(passed),
+        len(failed),
+        len(skipped),
+        summary["metrics"]["elapsed_seconds"],
+        summary["metrics"]["total_tokens"],
+    )
     return summary
 
 
@@ -595,9 +729,7 @@ def run_all_pairs(config: dict) -> dict:
         passed += len(pair_summary["passed"])
         failed += len(pair_summary["failed"])
         skipped += len(pair_summary["skipped"])
-        private_passed += sum(
-            1 for item in pair_summary["results"].values() if item.get("reward") == 1.0
-        )
+        private_passed += sum(1 for item in pair_summary["results"].values() if item.get("reward") == 1.0)
         pm = pair_summary.get("metrics") or {}
         llm_calls += int(pm.get("llm_calls") or 0)
         prompt_tokens += int(pm.get("prompt_tokens") or 0)
@@ -627,8 +759,13 @@ def run_all_pairs(config: dict) -> dict:
     write_summary(logs_root / "all_pairs_summary.json", summary)
     logger.info(
         "[All Pairs] Finished: total=%d passed=%d (private_passed=%d) failed=%d skipped=%d (elapsed=%.1fs, tokens=%d)",
-        total, passed, private_passed, failed, skipped,
-        summary["metrics"]["elapsed_seconds"], total_tokens,
+        total,
+        passed,
+        private_passed,
+        failed,
+        skipped,
+        summary["metrics"]["elapsed_seconds"],
+        total_tokens,
     )
     return summary
 

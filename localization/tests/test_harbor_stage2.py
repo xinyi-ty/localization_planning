@@ -1,8 +1,8 @@
 """Unit tests for Stage 2 Harbor build inheritance, scaffolding, and offline flags."""
 
 import json
-from pathlib import Path
 import tomllib
+from pathlib import Path
 
 from translation.batch_contracts import validated_files
 from translation.build_config import _strip_cargo_test_targets, prepare_target_test_config
@@ -11,20 +11,20 @@ from translation.target_project import seed_initial_business_files
 
 def test_strip_cargo_test_targets_preserves_metadata_and_deps() -> None:
     raw = (
-        '[package]\n'
+        "[package]\n"
         'name = "demo"\n'
         'version = "0.1.0"\n'
         'edition = "2021"\n\n'
-        '[lib]\n'
+        "[lib]\n"
         'name = "demo_lib"\n'
         'path = "src/lib.rs"\n\n'
-        '[[test]]\n'
+        "[[test]]\n"
         'name = "public_foo"\n'
         'path = "tests/public_tests/foo.rs"\n\n'
-        '[[test]]\n'
+        "[[test]]\n"
         'name = "public_bar"\n'
         'path = "tests/public_tests/bar.rs"\n\n'
-        '[dependencies]\n'
+        "[dependencies]\n"
         'serde = "1"\n'
     )
     cleaned = _strip_cargo_test_targets(raw)
@@ -76,7 +76,9 @@ def test_seed_initial_business_files_and_first_batch_edit(tmp_path: Path) -> Non
     target = tmp_path / "target"
     (orig / "src").mkdir(parents=True)
     (orig / "tests" / "public_tests").mkdir(parents=True)
-    (orig / "src" / "lib.rs").write_text("pub fn add(a: i32, b: i32) -> i32 {\n    unimplemented!()\n}\n", encoding="utf-8")
+    (orig / "src" / "lib.rs").write_text(
+        "pub fn add(a: i32, b: i32) -> i32 {\n    unimplemented!()\n}\n", encoding="utf-8"
+    )
     (orig / "tests" / "public_tests" / "t.rs").write_text("fn t() {}\n", encoding="utf-8")
 
     seeded = seed_initial_business_files(orig, target, "Rust")
@@ -93,15 +95,19 @@ def test_seed_initial_business_files_and_first_batch_edit(tmp_path: Path) -> Non
     # Allow edits directly on the first batch when scaffold files already exist
     target_files = {"src/lib.rs": (target / "src" / "lib.rs").read_text(encoding="utf-8")}
     response = {
-        "content": json.dumps({
-            "create_files": {},
-            "edits": [{
-                "path": "src/lib.rs",
-                "search": "    unimplemented!()",
-                "replace": "    a + b",
-            }],
-            "implemented": [],
-        })
+        "content": json.dumps(
+            {
+                "create_files": {},
+                "edits": [
+                    {
+                        "path": "src/lib.rs",
+                        "search": "    unimplemented!()",
+                        "replace": "    a + b",
+                    }
+                ],
+                "implemented": [],
+            }
+        )
     }
     produced, implemented = validated_files(response, target, "Rust", [], target_files)
     assert implemented == []

@@ -1,4 +1,5 @@
 """Batch source/test context slicing (with budget check) and output contract validation."""
+
 from pathlib import Path
 
 from localization.codegraph import symbol_identity, symbol_key
@@ -7,13 +8,15 @@ from localization.llm import ReplyFormatError, json_response
 
 from .file_tools import SOURCE_LAYOUTS, create_file, edit_file
 
-
 MAX_RESOURCE_TEXT_BYTES = 16_384
 MAX_SOURCE_CONTEXT_CHARS = 60_000
 
 
 def _validated_span(
-    row: dict, source_root: Path, language: str, file_lines: dict[str, list[str]],
+    row: dict,
+    source_root: Path,
+    language: str,
+    file_lines: dict[str, list[str]],
 ) -> tuple[str, int, int]:
     """Validate one source range and cache its file's line list."""
     key = symbol_key(row)
@@ -42,7 +45,11 @@ def _merge_spans(spans: list[tuple[int, int]]) -> list[list[int]]:
 
 
 def source_blocks(
-    source_root: Path, ranges: dict, language: str, *, max_chars: int = MAX_SOURCE_CONTEXT_CHARS,
+    source_root: Path,
+    ranges: dict,
+    language: str,
+    *,
+    max_chars: int = MAX_SOURCE_CONTEXT_CHARS,
 ) -> list[dict]:
     """Extract source blocks for entries and project dependencies; fail when over character budget."""
     file_lines: dict[str, list[str]] = {}
@@ -56,7 +63,7 @@ def source_blocks(
     for name in sorted(spans_by_file):
         lines = file_lines[name]
         for first, last in _merge_spans(spans_by_file[name]):
-            text = "".join(lines[first - 1:last])
+            text = "".join(lines[first - 1 : last])
             total_chars += len(text)
             blocks.append({"filePath": name, "startLine": first, "endLine": last, "source": text})
     if total_chars > max_chars:
@@ -68,12 +75,14 @@ def source_blocks(
 
 
 def test_texts(
-    project: Path, test_paths: list[Path], language: str, case_paths: set[str],
+    project: Path,
+    test_paths: list[Path],
+    language: str,
+    case_paths: set[str],
 ) -> dict[str, str]:
     """Collect assembled test sources and small decodable UTF-8 resource files for the prompt."""
     source_extensions = {
-        extension for layout in SOURCE_LAYOUTS.values() for suffixes in layout.values()
-        for extension in suffixes
+        extension for layout in SOURCE_LAYOUTS.values() for suffixes in layout.values() for extension in suffixes
     }
     texts = {}
     for path in test_paths:
@@ -91,8 +100,11 @@ def test_texts(
 
 
 def validated_files(
-    response: dict, project: Path, language: str,
-    entries: list[dict], target_files: dict[str, str],
+    response: dict,
+    project: Path,
+    language: str,
+    entries: list[dict],
+    target_files: dict[str, str],
 ) -> tuple[dict[Path, bytes], list[dict]]:
     """Validate the incremental protocol (create_files + edits) and produce final file bytes."""
     payload = json_response(response)
@@ -106,8 +118,12 @@ def validated_files(
 
     grouped_edits: dict[str, list[dict]] = {}
     for item in edits_arg:
-        if (not isinstance(item, dict) or set(item) != {"path", "search", "replace"}
-                or not isinstance(item["path"], str) or not item["path"]):
+        if (
+            not isinstance(item, dict)
+            or set(item) != {"path", "search", "replace"}
+            or not isinstance(item["path"], str)
+            or not item["path"]
+        ):
             raise ReplyFormatError(
                 "Each item in edits must contain exactly path, search, and replace, with a non-empty string path"
             )
@@ -140,9 +156,13 @@ def validated_files(
     known_entries = {symbol_identity(key) for key in entries}
     confirmed, valid_implemented = set(), []
     for item in implemented:
-        if (not isinstance(item, dict) or set(item) != {"name", "filePath", "startLine"}
-                or not isinstance(item["name"], str) or not isinstance(item["filePath"], str)
-                or type(item["startLine"]) is not int):
+        if (
+            not isinstance(item, dict)
+            or set(item) != {"name", "filePath", "startLine"}
+            or not isinstance(item["name"], str)
+            or not isinstance(item["filePath"], str)
+            or type(item["startLine"]) is not int
+        ):
             raise ReplyFormatError(
                 f"Each implemented item must be a source key containing name, filePath, and startLine: {item!r}"
             )

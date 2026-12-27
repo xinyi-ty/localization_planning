@@ -1,11 +1,11 @@
 """Run the offline Harbor verifier (tests/test.sh) after all batches pass public tests."""
 
 import json
-from pathlib import Path
 import shlex
 import shutil
 import subprocess
 import tempfile
+from pathlib import Path
 
 from localization.config import HarborTask
 
@@ -73,7 +73,7 @@ def run_harbor_verifier(
         "git config user.name Harbor\n"
         "git add -A\n"
         "git commit -q -m 'Initial empty translation state'\n"
-        "if [ -n \"$(ls -A /translated_target 2>/dev/null)\" ]; then\n"
+        'if [ -n "$(ls -A /translated_target 2>/dev/null)" ]; then\n'
         "    cp -r /translated_target/. /workspace/target_project/\n"
         "fi\n"
         "bash /tests/test.sh\n"
@@ -82,16 +82,31 @@ def run_harbor_verifier(
     with tempfile.TemporaryDirectory(prefix="harbor-overlay-") as tmp_overlay:
         overlay_dir = Path(tmp_overlay)
         staged_files = _stage_business_overlay(
-            translated_root, overlay_dir, task.target_language, business_files,
+            translated_root,
+            overlay_dir,
+            task.target_language,
+            business_files,
         )
         command = [
-            "docker", "run", "--rm", "--pull", "never", "--network", "none",
-            "--mount", f"type=bind,source={task.target_dir.resolve()},target=/baseline_target,readonly",
-            "--mount", f"type=bind,source={overlay_dir.resolve()},target=/translated_target,readonly",
-            "--mount", f"type=bind,source={(task.root / 'tests').resolve()},target=/tests,readonly",
-            "--mount", f"type=bind,source={eval_logs.resolve()},target=/logs",
+            "docker",
+            "run",
+            "--rm",
+            "--pull",
+            "never",
+            "--network",
+            "none",
+            "--mount",
+            f"type=bind,source={task.target_dir.resolve()},target=/baseline_target,readonly",
+            "--mount",
+            f"type=bind,source={overlay_dir.resolve()},target=/translated_target,readonly",
+            "--mount",
+            f"type=bind,source={(task.root / 'tests').resolve()},target=/tests,readonly",
+            "--mount",
+            f"type=bind,source={eval_logs.resolve()},target=/logs",
             task.base_image,
-            "bash", "-c", bootstrap,
+            "bash",
+            "-c",
+            bootstrap,
         ]
         with runner_log.open("w", encoding="utf-8") as stream:
             stream.write(f"$ {shlex.join(command)}\n")
@@ -99,8 +114,11 @@ def run_harbor_verifier(
             stream.flush()
             try:
                 subprocess.run(
-                    command, stdout=stream, stderr=subprocess.STDOUT,
-                    timeout=timeout_seconds, check=False,
+                    command,
+                    stdout=stream,
+                    stderr=subprocess.STDOUT,
+                    timeout=timeout_seconds,
+                    check=False,
                 )
             except (OSError, subprocess.TimeoutExpired) as exc:
                 raise RuntimeError(f"Harbor verifier container failed; see {runner_log}") from exc

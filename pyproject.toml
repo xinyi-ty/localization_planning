@@ -22,3 +22,14 @@ dev = [
 [tool.setuptools.packages.find]
 include = ["localization*", "translation*"]
 exclude = ["localization.tests*"]
+
+[tool.pytest.ini_options]
+testpaths = ["localization/tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "PIE", "FURB", "RUF021", "RUF100"]
+ignore = ["E501"]

@@ -1,8 +1,7 @@
 """Extract deduplicated compiler, collection, and runtime diagnostics with source context."""
 
-from pathlib import Path
 import re
-
+from pathlib import Path
 
 # Compiler diagnostic line patterns preserving file paths, line numbers, and error codes.
 DIAGNOSTIC_PATTERNS = {
@@ -14,26 +13,22 @@ DIAGNOSTIC_PATTERNS = {
     ),
     "Java": (
         re.compile(r"^\[ERROR\].*$"),
-        re.compile(r"^\s+(?:symbol|location|required|found|reason|equality constraints|lower bounds|upper bounds):\s+\S.*$"),
+        re.compile(
+            r"^\s+(?:symbol|location|required|found|reason|equality constraints|lower bounds|upper bounds):\s+\S.*$"
+        ),
     ),
-    "C#": (
-        re.compile(r"^.*\berror CS\d+:.*$"),
-    ),
+    "C#": (re.compile(r"^.*\berror CS\d+:.*$"),),
     "C++": (
         re.compile(r"^.*:\d+:\d+:\s+(?:fatal )?error:.*$"),
         re.compile(r"^.*\b(?:error|note):.*$"),
         re.compile(r"^.*\b(?:undefined reference to|multiple definition of)\b.*$"),
     ),
-    "Rust": (
-        re.compile(r"^error(?:\[E\d+\])?:.*$"),
-    ),
+    "Rust": (re.compile(r"^error(?:\[E\d+\])?:.*$"),),
 }
 
 # Additional runtime test-failure summary patterns layered onto DIAGNOSTIC_PATTERNS.
 TEST_FAILURE_PATTERNS = {
-    "Python": (
-        re.compile(r"^FAILED\s+.*$"),
-    ),
+    "Python": (re.compile(r"^FAILED\s+.*$"),),
     "Java": (
         re.compile(r"<<<\s*(?:FAILURE|ERROR)!"),
         re.compile(r"(?:AssertionFailedError|AssertionError|expected:|but was:|Exception:)"),
@@ -144,7 +139,7 @@ def _resolve_diagnostic_file(raw_path: str, project_root: Path) -> tuple[str, Pa
     cleaned = raw_path
     for prefix in ("/workspace/", "/target_project/"):
         if cleaned.startswith(prefix):
-            cleaned = cleaned[len(prefix):]
+            cleaned = cleaned[len(prefix) :]
             break
     cleaned = cleaned.removeprefix("./")
     candidate = Path(cleaned)
@@ -215,7 +210,11 @@ def test_failure_diagnostics(language: str, log: Path, *, project: Path | None =
         return []
     text = log.read_text(encoding="utf-8", errors="replace")
     collected = _collect_matching_lines(
-        language, text, patterns, rust_blocks=True, extra_patterns=TEST_FAILURE_PATTERNS.get(language, ()),
+        language,
+        text,
+        patterns,
+        rust_blocks=True,
+        extra_patterns=TEST_FAILURE_PATTERNS.get(language, ()),
     )
     if collected:
         return _attach_source_context(language, collected, project)

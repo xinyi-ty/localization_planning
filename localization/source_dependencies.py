@@ -1,8 +1,9 @@
 """Trace imports and Python module-level dependencies via getFileImports and getFileSymbols."""
+
+import re
 from collections import defaultdict, deque
 from collections.abc import Callable
 from pathlib import PurePosixPath
-import re
 
 from .codegraph import index_identity
 from .file_context import code_text
@@ -10,17 +11,17 @@ from .file_context import code_text
 
 def _external_entry(file: str, entry: dict) -> dict:
     return {
-        'name': entry['moduleSpecifier'],
-        'import': entry['source'].strip(),
-        'filePath': file,
-        'startLine': entry['startLine'],
+        "name": entry["moduleSpecifier"],
+        "import": entry["source"].strip(),
+        "filePath": file,
+        "startLine": entry["startLine"],
     }
 
 
 def _resolution_targets(resolution: dict) -> list[str]:
-    if 'targetFilePaths' in resolution:
-        return list(resolution['targetFilePaths'])
-    target = resolution.get('targetFilePath')
+    if "targetFilePaths" in resolution:
+        return list(resolution["targetFilePaths"])
+    target = resolution.get("targetFilePath")
     return [target] if target else []
 
 
@@ -33,46 +34,46 @@ def collect_file_dependencies(
     """Collect import line ranges and external dependencies via getFileImports."""
     dependency_ranges, external = {}, []
     for span in spans:
-        file = span['filePath']
+        file = span["filePath"]
         for entry in file_imports(file):
-            dependency_ranges[(file, entry['startLine'], entry['endLine'])] = {
-                'filePath': file,
-                'name': unit_name,
-                'startLine': entry['startLine'],
-                'endLine': entry['endLine'],
+            dependency_ranges[(file, entry["startLine"], entry["endLine"])] = {
+                "filePath": file,
+                "name": unit_name,
+                "startLine": entry["startLine"],
+                "endLine": entry["endLine"],
             }
-            if entry['resolution']['kind'] == 'external':
+            if entry["resolution"]["kind"] == "external":
                 external.append(_external_entry(file, entry))
     return dependency_ranges, external
 
 
 def _python_references(text: str) -> set[str]:
-    masked = code_text(text, 'Python')
-    return set(re.findall(r'(?<![\w.])[^\W\d]\w*(?:\.[^\W\d]\w*)*', masked))
+    masked = code_text(text, "Python")
+    return set(re.findall(r"(?<![\w.])[^\W\d]\w*(?:\.[^\W\d]\w*)*", masked))
 
 
 def _slice_lines(file_source: str, start: int, end: int) -> str:
-    return '\n'.join(file_source.splitlines()[start - 1:end])
+    return "\n".join(file_source.splitlines()[start - 1 : end])
 
 
 def _package_init_for_specifier(file: str, specifier: str, project_files: set[str]) -> str | None:
     """Return __init__.py path when a module specifier targets a package (e.g., from . import x)."""
-    if not specifier or specifier == '__future__':
+    if not specifier or specifier == "__future__":
         return None
-    relative = len(specifier) - len(specifier.lstrip('.'))
-    subpath = specifier.lstrip('.').replace('.', '/')
+    relative = len(specifier) - len(specifier.lstrip("."))
+    subpath = specifier.lstrip(".").replace(".", "/")
     if relative:
         parents = PurePosixPath(file).parents
         if relative > len(parents):
             return None
         base = parents[relative - 1]
-        candidate = ((base / subpath) if subpath else base) / '__init__.py'
+        candidate = ((base / subpath) if subpath else base) / "__init__.py"
         path = candidate.as_posix()
         return path if path in project_files else None
-    candidate = (PurePosixPath(subpath) / '__init__.py').as_posix()
+    candidate = (PurePosixPath(subpath) / "__init__.py").as_posix()
     if candidate in project_files:
         return candidate
-    matches = [name for name in project_files if name.endswith('/' + candidate)]
+    matches = [name for name in project_files if name.endswith("/" + candidate)]
     return matches[0] if len(matches) == 1 else None
 
 
@@ -90,14 +91,20 @@ def collect_python_dependencies(
     external_seen: set[tuple[str, int]] = set()
     project_file_set = set(project_files)
     pending = deque(
-        (span['filePath'], _python_references(_slice_lines(source(span['filePath']), span['startLine'], span['endLine'])))
+        (
+            span["filePath"],
+            _python_references(_slice_lines(source(span["filePath"]), span["startLine"], span["endLine"])),
+        )
         for span in spans
     )
     seen = defaultdict(set)
 
     def keep(file: str, first: int, last: int) -> None:
         ranges[(file, first, last)] = {
-            'filePath': file, 'name': unit_name, 'startLine': first, 'endLine': last,
+            "filePath": file,
+            "name": unit_name,
+            "startLine": first,
+            "endLine": last,
         }
 
     while pending:
@@ -109,72 +116,75 @@ def collect_python_dependencies(
         seen[file].update(references)
         if new_file:
             for parent in PurePosixPath(file).parents:
-                initializer = (parent / '__init__.py').as_posix()
-                if parent != PurePosixPath('.') and initializer != file and initializer in project_file_set:
+                initializer = (parent / "__init__.py").as_posix()
+                if parent != PurePosixPath(".") and initializer != file and initializer in project_file_set:
                     pending.append((initializer, set()))
 
         by_name = defaultdict(set)
         for reference in references:
-            by_name[reference.split('.')[0]].add(reference)
+            by_name[reference.split(".")[0]].add(reference)
 
         for entry in file_imports(file):
-            specifier = entry['moduleSpecifier']
+            specifier = entry["moduleSpecifier"]
             kept_entry = False
-            for binding in entry['bindings']:
-                local = binding['localName']
-                if specifier != '__future__' and local not in by_name:
+            for binding in entry["bindings"]:
+                local = binding["localName"]
+                if specifier != "__future__" and local not in by_name:
                     continue
                 if not kept_entry:
-                    keep(file, entry['startLine'], entry['endLine'])
+                    keep(file, entry["startLine"], entry["endLine"])
                     kept_entry = True
-                resolution = binding.get('resolution') or entry['resolution']
-                if resolution['kind'] == 'external':
-                    if (file, entry['startLine']) not in external_seen and specifier != '__future__':
-                        external_seen.add((file, entry['startLine']))
+                resolution = binding.get("resolution") or entry["resolution"]
+                if resolution["kind"] == "external":
+                    if (file, entry["startLine"]) not in external_seen and specifier != "__future__":
+                        external_seen.add((file, entry["startLine"]))
                         external.append(_external_entry(file, entry))
                     continue
-                if resolution['kind'] != 'project':
+                if resolution["kind"] != "project":
                     continue
                 targets = _resolution_targets(resolution)
                 pkg_init = _package_init_for_specifier(file, specifier, project_file_set)
-                if pkg_init and pkg_init not in targets and not binding['isWildcard']:
+                if pkg_init and pkg_init not in targets and not binding["isWildcard"]:
                     # Follow package __init__.py re-exports for imports such as `from . import alias`.
-                    pending.append((pkg_init, {binding['importedName'] or local}))
+                    pending.append((pkg_init, {binding["importedName"] or local}))
                 for target in targets:
-                    if binding['isWildcard'] or not binding['importedName']:
+                    if binding["isWildcard"] or not binding["importedName"]:
                         requested = set()
-                    elif specifier == binding['importedName']:
-                        prefix = local if local != binding['importedName'].split('.')[0] else binding['importedName']
-                        requested = {ref[len(prefix) + 1:] for ref in by_name.get(local, ()) if ref.startswith(prefix + '.')}
+                    elif specifier == binding["importedName"]:
+                        prefix = local if local != binding["importedName"].split(".")[0] else binding["importedName"]
+                        requested = {
+                            ref[len(prefix) + 1 :] for ref in by_name.get(local, ()) if ref.startswith(prefix + ".")
+                        }
                     else:
-                        imported = binding['importedName']
-                        requested = {imported + ref[len(local):] for ref in by_name.get(local, ())}
+                        imported = binding["importedName"]
+                        requested = {imported + ref[len(local) :] for ref in by_name.get(local, ())}
                     pending.append((target, requested))
 
         symbols_info = file_symbols(file)
-        symbols = symbols_info['symbols']
-        blocks = symbols_info['topLevelBlocks']
+        symbols = symbols_info["symbols"]
+        blocks = symbols_info["topLevelBlocks"]
         file_source = source(file)
-        guarded_blocks = [b for b in blocks if b['kind'] == 'if_statement']
+        guarded_blocks = [b for b in blocks if b["kind"] == "if_statement"]
 
         for sym in symbols:
-            if sym.get('container') is not None or sym['kind'] not in {'function', 'class'}:
+            if sym.get("container") is not None or sym["kind"] not in {"function", "class"}:
                 continue
-            if any(b['startLine'] < sym['startLine'] <= sym['endLine'] <= b['endLine'] for b in guarded_blocks):
+            if any(b["startLine"] < sym["startLine"] <= sym["endLine"] <= b["endLine"] for b in guarded_blocks):
                 continue
-            if sym['key']['name'] in by_name:
-                candidates[index_identity(sym['key'])] = sym['key']
+            if sym["key"]["name"] in by_name:
+                candidates[index_identity(sym["key"])] = sym["key"]
 
         for block in blocks:
-            first, last = block['startLine'], block['endLine']
+            first, last = block["startLine"], block["endLine"]
             nested_names = {
-                sym['key']['name'] for sym in symbols
-                if first <= sym['startLine'] <= sym['endLine'] <= last
+                sym["key"]["name"] for sym in symbols if first <= sym["startLine"] <= sym["endLine"] <= last
             }
-            bound = bool((set(block['definedNames']) | nested_names) & by_name.keys())
+            bound = bool((set(block["definedNames"]) | nested_names) & by_name.keys())
             initializes_package = (
-                new_file and PurePosixPath(file).name == '__init__.py'
-                and not block['definedNames'] and not nested_names
+                new_file
+                and PurePosixPath(file).name == "__init__.py"
+                and not block["definedNames"]
+                and not nested_names
             )
             if bound or initializes_package:
                 keep(file, first, last)

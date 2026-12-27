@@ -4,12 +4,13 @@ import json
 from pathlib import Path
 from unittest.mock import Mock, call
 
-from localization import Localization
-
 import pytest
 
-from translation import main, target_verification as validation, translate_batch
-from translation.diagnostics import extract_diagnostics, test_failure_diagnostics as failure_diagnostics
+from localization import Localization
+from translation import main, translate_batch
+from translation import target_verification as validation
+from translation.diagnostics import extract_diagnostics
+from translation.diagnostics import test_failure_diagnostics as failure_diagnostics
 from translation.target_dependencies import find_target_dependencies
 
 
@@ -32,7 +33,7 @@ def _make_harbor_demo(
         f'source_language = "{source_lang}"\n'
         f'target_language = "{target_lang}"\n'
         f'base_image = "{base_image}"\n'
-        'has_public_tests = true\n',
+        "has_public_tests = true\n",
         encoding="utf-8",
     )
     src = repo / "environment/source_project"
@@ -48,13 +49,29 @@ def _make_harbor_demo(
     return src, tgt
 
 
-_FAKE_HARBOR_RESULT = {"reward": 1.0, "passed": True, "base_image": "repo-trans-base-python:latest", "verifier_dir": "", "metrics": {}}
+_FAKE_HARBOR_RESULT = {
+    "reward": 1.0,
+    "passed": True,
+    "base_image": "repo-trans-base-python:latest",
+    "verifier_dir": "",
+    "metrics": {},
+}
 
 
-@pytest.mark.parametrize("failure,reuse", [
-    (None, False), ("mapping", False), ("assembly", False), ("tests", False), ("write_scope", False),
-    (None, True), ("reuse_tests", True), ("empty_first", False), ("empty_all", False),
-])
+@pytest.mark.parametrize(
+    "failure,reuse",
+    [
+        (None, False),
+        ("mapping", False),
+        ("assembly", False),
+        ("tests", False),
+        ("write_scope", False),
+        (None, True),
+        ("reuse_tests", True),
+        ("empty_first", False),
+        ("empty_all", False),
+    ],
+)
 def test_publish_batches_only_after_cumulative_tests(tmp_path, monkeypatch, failure, reuse):
     repo = tmp_path / "dataset/Java_to_Python/demo"
     source, target_root = _make_harbor_demo(repo, extra_files={"requirements.txt": "pytest==9.2.0\n"})
@@ -64,8 +81,11 @@ def test_publish_batches_only_after_cumulative_tests(tmp_path, monkeypatch, fail
     cases, keys = {}, {}
     for number, name in enumerate(("add", "multiply", "multiply_again"), 1):
         cases[number] = [{"filePath": "public_tests/test_calc.py", "name": f"test_{name}", "startLine": number}]
-        keys[number] = {"filePath": "Calc.java", "name": "multiply" if number == 3 else name,
-                        "startLine": min(number, 2)}
+        keys[number] = {
+            "filePath": "Calc.java",
+            "name": "multiply" if number == 3 else name,
+            "startLine": min(number, 2),
+        }
     test_source = ["def test_add(): pass", "def test_multiply(): pass", "def test_multiply_again(): pass"]
     (original / "test_calc.py").write_text("\n".join(test_source) + "\n")
     for directory in (source, original):
@@ -75,10 +95,16 @@ def test_publish_batches_only_after_cumulative_tests(tmp_path, monkeypatch, fail
     work_repo = out / "workspace/Java_to_Python/demo"
     source_copy = work_repo / "source_project"
     test_copy = work_repo / "input/target_project"
-    settings = {"dataset": {"path": str(tmp_path / "dataset"), "source_lang": "Java",
-                            "target_lang": "Python", "repository": "demo"},
-                "output_dir": str(tmp_path / "results"),
-                "codegraph": {"base_url": "http://127.0.0.1:3000", "timeout_seconds": 20}}
+    settings = {
+        "dataset": {
+            "path": str(tmp_path / "dataset"),
+            "source_lang": "Java",
+            "target_lang": "Python",
+            "repository": "demo",
+        },
+        "output_dir": str(tmp_path / "results"),
+        "codegraph": {"base_url": "http://127.0.0.1:3000", "timeout_seconds": 20},
+    }
     api = Mock(source="Java", target="Python")
     api.plan_tests.return_value = cases
 
@@ -121,6 +147,7 @@ def test_publish_batches_only_after_cumulative_tests(tmp_path, monkeypatch, fail
     api.iter_assembled_tests.side_effect = assemble
     api.map_tests.side_effect = mapped
     api.extract_source.side_effect = ranges
+
     def create_locator(config, *, source_directory="source_project", target_directory, validate_harbor=True):
         project = Localization(
             config,
@@ -136,8 +163,11 @@ def test_publish_batches_only_after_cumulative_tests(tmp_path, monkeypatch, fail
     monkeypatch.setattr(main, "run_harbor_verifier", lambda *a, **k: dict(_FAKE_HARBOR_RESULT))
     monkeypatch.setattr(main, "load_model_settings", lambda: {"model": "provider/test-model"})
     dependency = {"filePath": "calc.py", "name": "add", "startLine": 1}
-    deps = Mock(side_effect=lambda graph, language, original, candidate, new, test_paths, business:
-                [{"case": new[0], "dependencies": [dependency]}])
+    deps = Mock(
+        side_effect=lambda graph, language, original, candidate, new, test_paths, business: [
+            {"case": new[0], "dependencies": [dependency]}
+        ]
+    )
     monkeypatch.setattr(main, "find_target_dependencies", deps)
     requirements = "pytest==9.2.0\n"
     tested = []
@@ -148,7 +178,7 @@ def test_publish_batches_only_after_cumulative_tests(tmp_path, monkeypatch, fail
         tested.append(cumulative[:])
         assert candidate.joinpath("public_tests/resource.dat").read_bytes() == bytes([number])
         assert candidate.joinpath("requirements.txt").read_text() == requirements
-        if number == 2 and failure == "tests" or number == 3 and failure == "reuse_tests":
+        if (number == 2 and failure == "tests") or (number == 3 and failure == "reuse_tests"):
             raise RuntimeError("missing test")
         return {"passed_cases": [case["name"] for case in cumulative], "passed_instances": number}
 
@@ -182,15 +212,13 @@ def test_publish_batches_only_after_cumulative_tests(tmp_path, monkeypatch, fail
             edits = []
         else:
             create_files = {}
-            edits = ([{"path": "calc.py", "search": add.strip(), "replace": multiply.strip()}]
-                     if number == 2 else [])
+            edits = [{"path": "calc.py", "search": add.strip(), "replace": multiply.strip()}] if number == 2 else []
         if number == 2 and failure == "write_scope":
             create_files["public_tests/test_calc.py"] = "def test_fake(): pass\n"
         assert "source_to_target" not in context
         if number == 1 and not failure and not reuse and len(messages) == 2:
             create_files["calc.py"] = "```python\n" + add + "```"
-        payload = {"create_files": create_files, "edits": edits,
-                   "implemented": [keys[number]] if number < 3 else []}
+        payload = {"create_files": create_files, "edits": edits, "implemented": [keys[number]] if number < 3 else []}
         return {"content": "```json\n" + json.dumps(payload) + "\n```", "finish_reason": "stop"}
 
     model = Mock(side_effect=reply)
@@ -270,8 +298,7 @@ def test_target_dependencies_from_assembled_positions(tmp_path):
     graph = Mock()
     graph.function_keys.return_value = [key, helper, existing]
     graph.callees.side_effect = lambda _, node: {"functions": [helper] if node == key else [existing, key]}
-    rows = find_target_dependencies(graph, "Python", tmp_path / "original", project,
-                                    [original], [test], {"calc.py"})
+    rows = find_target_dependencies(graph, "Python", tmp_path / "original", project, [original], [test], {"calc.py"})
     assert rows == [{"case": original, "dependencies": [existing]}]
     assert graph.callees.call_args_list == [call(project, key), call(project, helper)]
 
@@ -282,6 +309,7 @@ def test_report_rejects_missing_cumulative_case(tmp_path, monkeypatch):
     (public_dir / "test_calc.py").write_text("def test_add(): pass\ndef test_multiply(): pass\n", encoding="utf-8")
     from localization.codegraph import CodeGraph
     from localization.public_test_analysis import analyze_tests
+
     graph = CodeGraph({"base_url": "http://127.0.0.1:3000", "timeout_seconds": 30})
     cases = [row["case"] for row in analyze_tests([public_dir], "Python", graph)["cases"]]
 
@@ -294,11 +322,14 @@ def test_report_rejects_missing_cumulative_case(tmp_path, monkeypatch):
 
     monkeypatch.setattr(validation.subprocess, "run", incomplete_report)
     with pytest.raises(RuntimeError, match=r"missing=.*test_add"):
-        validation.run_target_tests("Python", cases, tmp_path, tmp_path, tmp_path, graph, base_image="repo-trans-base-python:latest")
+        validation.run_target_tests(
+            "Python", cases, tmp_path, tmp_path, tmp_path, graph, base_image="repo-trans-base-python:latest"
+        )
 
 
 def test_expected_tests_and_reports_cover_all_five_languages(tmp_path, monkeypatch):
     from collections import Counter
+
     from localization.codegraph import CodeGraph
     from localization.public_test_analysis import analyze_tests
 
@@ -318,10 +349,12 @@ def test_expected_tests_and_reports_cover_all_five_languages(tmp_path, monkeypat
         encoding="utf-8",
     )
     java_cases = [row["case"] for row in analyze_tests([java_dir], "Java", graph)["cases"]]
-    assert validation.expected_tests("Java", java_cases, tmp_path / "java/target_project", graph) == Counter({
-        ("com.example.public_tests.OuterTest", "top"): 1,
-        ("com.example.public_tests.OuterTest$Inner", "checks"): 1,
-    })
+    assert validation.expected_tests("Java", java_cases, tmp_path / "java/target_project", graph) == Counter(
+        {
+            ("com.example.public_tests.OuterTest", "top"): 1,
+            ("com.example.public_tests.OuterTest$Inner", "checks"): 1,
+        }
+    )
 
     # 2. C#: nested class + helper noise + TRX '+' normalization
     cs_dir = tmp_path / "cs/public_tests"
@@ -335,20 +368,22 @@ def test_expected_tests_and_reports_cover_all_five_languages(tmp_path, monkeypat
     )
     cs_cases = [row["case"] for row in analyze_tests([cs_dir], "C#", graph)["cases"]]
     cs_expected = validation.expected_tests("C#", cs_cases, tmp_path / "cs", graph)
-    assert cs_expected == Counter({
-        ("Demo.SampleTest", "First"): 1,
-        ("Demo.SampleTest.Inner", "Nested"): 1,
-    })
+    assert cs_expected == Counter(
+        {
+            ("Demo.SampleTest", "First"): 1,
+            ("Demo.SampleTest.Inner", "Nested"): 1,
+        }
+    )
     trx = tmp_path / "results.trx"
     trx.write_text(
         '<TestRun xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010">'
-        '<TestDefinitions>'
+        "<TestDefinitions>"
         '<UnitTest id="1"><TestMethod className="Demo.SampleTest, TargetTests" name="First"/></UnitTest>'
         '<UnitTest id="2"><TestMethod className="Demo.SampleTest+Inner" name="Nested"/></UnitTest>'
-        '</TestDefinitions><Results>'
+        "</TestDefinitions><Results>"
         '<UnitTestResult testId="1" outcome="Passed"/>'
         '<UnitTestResult testId="2" outcome="Passed"/>'
-        '</Results></TestRun>',
+        "</Results></TestRun>",
         encoding="utf-8",
     )
     assert Counter(k for k, ok in validation.xml_results("C#", [trx], tmp_path) if ok) == cs_expected
@@ -368,21 +403,23 @@ def test_expected_tests_and_reports_cover_all_five_languages(tmp_path, monkeypat
     )
     py_cases = [row["case"] for row in analyze_tests([py_dir], "Python", graph)["cases"]]
     py_expected = validation.expected_tests("Python", py_cases, tmp_path / "py", graph)
-    assert py_expected == Counter({
-        ("public_tests/test_dup.py", "test_top"): 1,
-        ("public_tests/test_dup.py::TestA", "test_same"): 1,
-        ("public_tests/test_dup.py::TestA.TestInner", "test_inner"): 1,
-        ("public_tests/test_dup.py::TestB", "test_same"): 1,
-    })
+    assert py_expected == Counter(
+        {
+            ("public_tests/test_dup.py", "test_top"): 1,
+            ("public_tests/test_dup.py::TestA", "test_same"): 1,
+            ("public_tests/test_dup.py::TestA.TestInner", "test_inner"): 1,
+            ("public_tests/test_dup.py::TestB", "test_same"): 1,
+        }
+    )
     py_xml = tmp_path / "py.xml"
     py_xml.write_text(
-        '<testsuite>'
+        "<testsuite>"
         '<testcase classname="public_tests.test_dup" file="public_tests/test_dup.py" name="test_top[1]"/>'
         '<testcase classname="public_tests.test_dup" file="public_tests/test_dup.py" name="test_top[2]"/>'
         '<testcase classname="public_tests.test_dup.TestA" file="public_tests/test_dup.py" name="test_same"/>'
         '<testcase classname="public_tests.test_dup.TestA.TestInner" file="public_tests/test_dup.py" name="test_inner"/>'
         '<testcase classname="public_tests.test_dup.TestB" file="public_tests/test_dup.py" name="test_same"/>'
-        '</testsuite>',
+        "</testsuite>",
         encoding="utf-8",
     )
     assert {k for k, ok in validation.xml_results("Python", [py_xml], tmp_path) if ok} == set(py_expected)
@@ -398,9 +435,7 @@ def test_expected_tests_and_reports_cover_all_five_languages(tmp_path, monkeypat
 
     def fake_rust_run(*args, **kwargs):
         (rs_logs / ".public-list.txt").write_text(
-            "batch_0::sub_a::works: test\n"
-            "batch_0::sub_b::works: test\n"
-            "batch_1::panics: test\n",
+            "batch_0::sub_a::works: test\nbatch_0::sub_b::works: test\nbatch_1::panics: test\n",
             encoding="utf-8",
         )
         stdout = kwargs["stdout"]
@@ -413,12 +448,15 @@ def test_expected_tests_and_reports_cover_all_five_languages(tmp_path, monkeypat
         )
 
     monkeypatch.setattr(validation.subprocess, "run", fake_rust_run)
-    rs_summary = validation.run_target_tests("Rust", rs_cases, tmp_path, tmp_path, rs_logs, graph, base_image="repo-trans-base-rust:latest")
+    rs_summary = validation.run_target_tests(
+        "Rust", rs_cases, tmp_path, tmp_path, rs_logs, graph, base_image="repo-trans-base-rust:latest"
+    )
     assert rs_summary["passed_instances"] == 3
 
 
 def test_translate_batch_repairs_invalid_layout_path_once(tmp_path, monkeypatch):
     from translation.system_prompt import LANGUAGE_GUIDANCE
+
     assert "src" in LANGUAGE_GUIDANCE["C++"] and "include" in LANGUAGE_GUIDANCE["C++"]
     assert "src/main/java" in LANGUAGE_GUIDANCE["Java"]
     assert "src/lib.rs" in LANGUAGE_GUIDANCE["Rust"]
@@ -467,8 +505,13 @@ def test_translate_batch_repairs_invalid_layout_path_once(tmp_path, monkeypatch)
 
     monkeypatch.setattr(translate_batch, "_call_model", fake_call)
     result = translate_batch.translate_batch(
-        batch, project, [test_file], {"CMakeLists.txt": ""}, logs,
-        translate_batch.PublishedTranslation(), [],
+        batch,
+        project,
+        [test_file],
+        {"CMakeLists.txt": ""},
+        logs,
+        translate_batch.PublishedTranslation(),
+        [],
     )
     assert len(calls) == 2
     assert result["generated_files"] == ["src/alias_tips.h"]
@@ -480,17 +523,23 @@ def test_validated_files_allows_java_package_named_public_tests_under_src_main_j
     project.mkdir()
     entry = {"filePath": "adblockparser/parser.py", "name": "AdblockRule", "startLine": 1}
     response = {
-        "content": json.dumps({
-            "create_files": {
-                "src/main/java/com/example/public_tests/AdblockRule.java": "package com.example.public_tests;\npublic class AdblockRule {}\n",
-            },
-            "edits": [],
-            "implemented": [entry],
-        }),
+        "content": json.dumps(
+            {
+                "create_files": {
+                    "src/main/java/com/example/public_tests/AdblockRule.java": "package com.example.public_tests;\npublic class AdblockRule {}\n",
+                },
+                "edits": [],
+                "implemented": [entry],
+            }
+        ),
         "finish_reason": "stop",
     }
     produced, _ = translate_batch.validated_files(
-        response, project, "Java", [entry], {},
+        response,
+        project,
+        "Java",
+        [entry],
+        {},
     )
     assert (project / "src/main/java/com/example/public_tests/AdblockRule.java") in produced
 
@@ -521,29 +570,36 @@ def test_run_target_tests_accepts_parameterized_instances_and_rejects_partial_fa
 
     def fake_java_pass(*args, **kwargs):
         (java_logs / "target/surefire-reports/TEST-com.example.public_tests.MathPublicTest.xml").write_text(
-            '<testsuite>'
+            "<testsuite>"
             '<testcase classname="com.example.public_tests.MathPublicTest" name="checkEven(int, int)[1]"/>'
             '<testcase classname="com.example.public_tests.MathPublicTest" name="checkEven(int, int)[2]"/>'
-            '</testsuite>',
+            "</testsuite>",
             encoding="utf-8",
         )
 
     monkeypatch.setattr(validation.subprocess, "run", fake_java_pass)
-    java_summary = validation.run_target_tests("Java", java_cases, java_root, java_root, java_logs, graph, base_image="repo-trans-base-java:latest")
-    assert java_summary == {"passed_cases": [("com.example.public_tests.MathPublicTest", "checkEven")], "passed_instances": 2}
+    java_summary = validation.run_target_tests(
+        "Java", java_cases, java_root, java_root, java_logs, graph, base_image="repo-trans-base-java:latest"
+    )
+    assert java_summary == {
+        "passed_cases": [("com.example.public_tests.MathPublicTest", "checkEven")],
+        "passed_instances": 2,
+    }
 
     def fake_java_partial_fail(*args, **kwargs):
         (java_logs / "target/surefire-reports/TEST-com.example.public_tests.MathPublicTest.xml").write_text(
-            '<testsuite>'
+            "<testsuite>"
             '<testcase classname="com.example.public_tests.MathPublicTest" name="checkEven(int, int)[1]"/>'
             '<testcase classname="com.example.public_tests.MathPublicTest" name="checkEven(int, int)[2]"><failure/></testcase>'
-            '</testsuite>',
+            "</testsuite>",
             encoding="utf-8",
         )
 
     monkeypatch.setattr(validation.subprocess, "run", fake_java_partial_fail)
     with pytest.raises(RuntimeError, match=r"failed_or_skipped=.*checkEven"):
-        validation.run_target_tests("Java", java_cases, java_root, java_root, java_logs, graph, base_image="repo-trans-base-java:latest")
+        validation.run_target_tests(
+            "Java", java_cases, java_root, java_root, java_logs, graph, base_image="repo-trans-base-java:latest"
+        )
 
     # 2. C++ TEST_P expanding to /0 and /1 instances should pass.
     cpp_root = tmp_path / "cpp_repo"
@@ -565,12 +621,14 @@ def test_run_target_tests_accepts_parameterized_instances_and_rejects_partial_fa
             '<testsuites><testsuite name="Inst/ParamSuite">'
             '<testcase classname="Inst/ParamSuite" name="Checks/0"/>'
             '<testcase classname="Inst/ParamSuite" name="Checks/1"/>'
-            '</testsuite></testsuites>',
+            "</testsuite></testsuites>",
             encoding="utf-8",
         )
 
     monkeypatch.setattr(validation.subprocess, "run", fake_cpp_pass)
-    cpp_summary = validation.run_target_tests("C++", cpp_cases, cpp_root, cpp_root, cpp_logs, graph, base_image="repo-trans-base-cpp:latest")
+    cpp_summary = validation.run_target_tests(
+        "C++", cpp_cases, cpp_root, cpp_root, cpp_logs, graph, base_image="repo-trans-base-cpp:latest"
+    )
     assert cpp_summary == {"passed_cases": [("ParamSuite", "Checks")], "passed_instances": 2}
 
 
@@ -587,10 +645,14 @@ def test_middle_empty_batch_defers_when_reuse_previous_fails(tmp_path, monkeypat
     ]
     (original / "test_calc.py").write_text("\n".join(test_lines) + "\n", encoding="utf-8")
 
-    cases = [{"filePath": "public_tests/test_calc.py", "name": name, "startLine": line}
-             for line, name in ((1, "test_add"), (2, "test_noop_import_future"), (3, "test_mul"))]
-    keys = {1: {"filePath": "Calc.java", "name": "add", "startLine": 1},
-            3: {"filePath": "Calc.java", "name": "mul", "startLine": 1}}
+    cases = [
+        {"filePath": "public_tests/test_calc.py", "name": name, "startLine": line}
+        for line, name in ((1, "test_add"), (2, "test_noop_import_future"), (3, "test_mul"))
+    ]
+    keys = {
+        1: {"filePath": "Calc.java", "name": "add", "startLine": 1},
+        3: {"filePath": "Calc.java", "name": "mul", "startLine": 1},
+    }
     api = Mock()
     api.source, api.target = "Java", "Python"
     api.graph = Mock()
@@ -604,9 +666,7 @@ def test_middle_empty_batch_defers_when_reuse_previous_fails(tmp_path, monkeypat
             yield number, [str(target)]
 
     api.iter_assembled_tests.side_effect = fake_rounds
-    api.map_tests.side_effect = lambda repo, batch: {
-        n: {1: [keys[1]], 2: [], 3: [keys[3]]}[n] for n in batch
-    }
+    api.map_tests.side_effect = lambda repo, batch: {n: {1: [keys[1]], 2: [], 3: [keys[3]]}[n] for n in batch}
     api.extract_source.side_effect = lambda repo, funcs: {
         "entry_units": [{**funcs[0], "endLine": 1}],
         "dependencies": {"project": [], "external": []},
@@ -624,26 +684,38 @@ def test_middle_empty_batch_defers_when_reuse_previous_fails(tmp_path, monkeypat
 
     monkeypatch.setattr(main, "run_target_tests", fake_tests)
     monkeypatch.setattr(main, "run_harbor_verifier", lambda *a, **k: dict(_FAKE_HARBOR_RESULT))
-    monkeypatch.setattr(translate_batch, "_call_model", lambda messages: {
-        "content": json.dumps({
-            "create_files": {"calc.py": "def add(a, b): return a + b\ndef mul(a, b): return a * b\n"} if len(tested) == 0 else {},
-            "edits": [],
-            "implemented": [keys[1]] if len(tested) == 0 else [keys[3]],
-        }),
-        "finish_reason": "stop",
-    })
+    monkeypatch.setattr(
+        translate_batch,
+        "_call_model",
+        lambda messages: {
+            "content": json.dumps(
+                {
+                    "create_files": {"calc.py": "def add(a, b): return a + b\ndef mul(a, b): return a * b\n"}
+                    if len(tested) == 0
+                    else {},
+                    "edits": [],
+                    "implemented": [keys[1]] if len(tested) == 0 else [keys[3]],
+                }
+            ),
+            "finish_reason": "stop",
+        },
+    )
 
     out = tmp_path / "out"
-    settings = {"dataset": {"path": str(dataset), "source_lang": "Java", "target_lang": "Python", "repository": "demo"},
-                "codegraph": {"base_url": "http://127.0.0.1:3000", "timeout_seconds": 30},
-                "output_dir": str(out)}
+    settings = {
+        "dataset": {"path": str(dataset), "source_lang": "Java", "target_lang": "Python", "repository": "demo"},
+        "codegraph": {"base_url": "http://127.0.0.1:3000", "timeout_seconds": 30},
+        "output_dir": str(out),
+    }
     summary = main.run_repository(settings)
     assert summary["status"] == "passed"
     assert summary["batches"] == {1: "passed", 2: "deferred", 3: "passed"}
     assert tested == [1, 2, 3]
     logs_dir = Path(summary["target_project"]).parents[3] / "logs/Java_to_Python/demo"
     assert json.loads((logs_dir / "plan.json").read_text(encoding="utf-8")) == {
-        "1": [cases[0]], "2": [cases[1]], "3": [cases[2]],
+        "1": [cases[0]],
+        "2": [cases[1]],
+        "3": [cases[2]],
     }
     assert (logs_dir / "assembly/round_001/target_project/public_tests/test_calc.py").is_file()
     assert (logs_dir / "batch_001/assembly.json").is_file()
@@ -658,15 +730,18 @@ def test_deferred_cases_are_remapped_and_sliced_with_the_next_batch(tmp_path, mo
     source, target_root = _make_harbor_demo(dataset / "Java_to_Python/demo")
     original = target_root / "public_tests"
     original.mkdir(parents=True)
-    (source / "Calc.java").write_text(
-        "class Calc { int add(int a, int b) { return a + b; } }\n", encoding="utf-8")
+    (source / "Calc.java").write_text("class Calc { int add(int a, int b) { return a + b; } }\n", encoding="utf-8")
     test_lines = ["def test_add(): pass", "def test_mul(): pass"]
     (original / "test_calc.py").write_text("\n".join(test_lines) + "\n", encoding="utf-8")
 
-    cases = [{"filePath": "public_tests/test_calc.py", "name": name, "startLine": line}
-             for line, name in ((1, "test_add"), (2, "test_mul"))]
-    keys = {1: {"filePath": "Calc.java", "name": "add", "startLine": 1},
-            2: {"filePath": "Calc.java", "name": "mul", "startLine": 1}}
+    cases = [
+        {"filePath": "public_tests/test_calc.py", "name": name, "startLine": line}
+        for line, name in ((1, "test_add"), (2, "test_mul"))
+    ]
+    keys = {
+        1: {"filePath": "Calc.java", "name": "add", "startLine": 1},
+        2: {"filePath": "Calc.java", "name": "mul", "startLine": 1},
+    }
     api = Mock()
     api.source, api.target = "Java", "Python"
     api.graph = Mock()
@@ -697,27 +772,39 @@ def test_deferred_cases_are_remapped_and_sliced_with_the_next_batch(tmp_path, mo
     monkeypatch.setattr(main, "find_target_dependencies", lambda *args, **kwargs: [])
     monkeypatch.setattr(main, "load_model_settings", lambda: {"model": "provider/test-model"})
     monkeypatch.setattr(main, "probe_compilation", lambda *args, **kwargs: [])
-    monkeypatch.setattr(main, "run_target_tests", lambda language, cumulative, *a, **k: {
-        "passed_cases": [(c["filePath"], c["name"]) for c in cumulative],
-        "passed_instances": len(cumulative)})
+    monkeypatch.setattr(
+        main,
+        "run_target_tests",
+        lambda language, cumulative, *a, **k: {
+            "passed_cases": [(c["filePath"], c["name"]) for c in cumulative],
+            "passed_instances": len(cumulative),
+        },
+    )
     monkeypatch.setattr(main, "run_harbor_verifier", lambda *a, **k: dict(_FAKE_HARBOR_RESULT))
 
     contexts = []
 
     def respond(messages):
         contexts.append(json.loads(messages[-1]["content"]))
-        return {"content": json.dumps({
-            "create_files": {"calc.py": "def add(a, b): return a + b\ndef mul(a, b): return a * b\n"},
-            "edits": [], "implemented": [keys[1], keys[2]],
-        }), "finish_reason": "stop"}
+        return {
+            "content": json.dumps(
+                {
+                    "create_files": {"calc.py": "def add(a, b): return a + b\ndef mul(a, b): return a * b\n"},
+                    "edits": [],
+                    "implemented": [keys[1], keys[2]],
+                }
+            ),
+            "finish_reason": "stop",
+        }
 
     monkeypatch.setattr(translate_batch, "_call_model", respond)
 
     out = tmp_path / "out"
-    settings = {"dataset": {"path": str(dataset), "source_lang": "Java", "target_lang": "Python",
-                            "repository": "demo"},
-                "codegraph": {"base_url": "http://127.0.0.1:3000", "timeout_seconds": 30},
-                "output_dir": str(out)}
+    settings = {
+        "dataset": {"path": str(dataset), "source_lang": "Java", "target_lang": "Python", "repository": "demo"},
+        "codegraph": {"base_url": "http://127.0.0.1:3000", "timeout_seconds": 30},
+        "output_dir": str(out),
+    }
     summary = main.run_repository(settings)
 
     assert summary["status"] == "passed"
@@ -760,10 +847,11 @@ def _single_batch_fixture(tmp_path):
         "entry_units": [{**key, "endLine": 1}],
         "dependencies": {"project": [], "external": []},
     }
-    settings = {"dataset": {"path": str(dataset), "source_lang": "Java", "target_lang": "Python",
-                            "repository": "demo"},
-                "codegraph": {"base_url": "http://127.0.0.1:3000", "timeout_seconds": 30},
-                "output_dir": str(tmp_path / "out")}
+    settings = {
+        "dataset": {"path": str(dataset), "source_lang": "Java", "target_lang": "Python", "repository": "demo"},
+        "codegraph": {"base_url": "http://127.0.0.1:3000", "timeout_seconds": 30},
+        "output_dir": str(tmp_path / "out"),
+    }
     return settings, api, key
 
 
@@ -783,23 +871,43 @@ def test_compile_diagnostics_are_fed_back_until_the_probe_passes(tmp_path, monke
 
     monkeypatch.setattr(main, "probe_compilation", fake_probe)
     monkeypatch.setattr(main, "run_harbor_verifier", lambda *a, **k: dict(_FAKE_HARBOR_RESULT))
-    monkeypatch.setattr(main, "run_target_tests", lambda *args, **kwargs: {
-        "passed_cases": [("public_tests/test_calc.py", "test_add")], "passed_instances": 1})
+    monkeypatch.setattr(
+        main,
+        "run_target_tests",
+        lambda *args, **kwargs: {"passed_cases": [("public_tests/test_calc.py", "test_add")], "passed_instances": 1},
+    )
 
     def respond(messages):
         requests.append(messages)
         if len(requests) > 1:
             repairs.append(messages[0]["content"])
         if len(requests) == 1:
-            return {"content": json.dumps({
-                "create_files": {"calc.py": "def add(a, b): return a + b\n"},
-                "edits": [], "implemented": [key],
-            }), "finish_reason": "stop"}
-        return {"content": json.dumps({
-            "create_files": {},
-            "edits": [{"path": "calc.py", "search": "def add(a, b): return a + b", "replace": "def add(a, b):\n    return a + b"}],
-            "implemented": [key],
-        }), "finish_reason": "stop"}
+            return {
+                "content": json.dumps(
+                    {
+                        "create_files": {"calc.py": "def add(a, b): return a + b\n"},
+                        "edits": [],
+                        "implemented": [key],
+                    }
+                ),
+                "finish_reason": "stop",
+            }
+        return {
+            "content": json.dumps(
+                {
+                    "create_files": {},
+                    "edits": [
+                        {
+                            "path": "calc.py",
+                            "search": "def add(a, b): return a + b",
+                            "replace": "def add(a, b):\n    return a + b",
+                        }
+                    ],
+                    "implemented": [key],
+                }
+            ),
+            "finish_reason": "stop",
+        }
 
     monkeypatch.setattr(translate_batch, "_call_model", respond)
     summary = main.run_repository(settings)
@@ -829,15 +937,27 @@ def test_probe_failure_within_budget_stops_after_max_rounds(tmp_path, monkeypatc
 
     monkeypatch.setattr(main, "probe_compilation", always_failing)
     monkeypatch.setattr(main, "run_harbor_verifier", lambda *a, **k: dict(_FAKE_HARBOR_RESULT))
-    monkeypatch.setattr(main, "run_target_tests", lambda *args, **kwargs: {
-        "passed_cases": [("public_tests/test_calc.py", "test_add")], "passed_instances": 1})
-    monkeypatch.setattr(translate_batch, "_call_model", lambda messages: {
-        "content": json.dumps({
-            "create_files": {} if "REPAIR REQUEST" in messages[0]["content"] else {"calc.py": "def add(a, b): return a + b\n"},
-            "edits": [],
-            "implemented": [key],
-        }),
-        "finish_reason": "stop"})
+    monkeypatch.setattr(
+        main,
+        "run_target_tests",
+        lambda *args, **kwargs: {"passed_cases": [("public_tests/test_calc.py", "test_add")], "passed_instances": 1},
+    )
+    monkeypatch.setattr(
+        translate_batch,
+        "_call_model",
+        lambda messages: {
+            "content": json.dumps(
+                {
+                    "create_files": {}
+                    if "REPAIR REQUEST" in messages[0]["content"]
+                    else {"calc.py": "def add(a, b): return a + b\n"},
+                    "edits": [],
+                    "implemented": [key],
+                }
+            ),
+            "finish_reason": "stop",
+        },
+    )
 
     summary = main.run_repository(settings)
     assert summary["status"] == "passed"
@@ -865,13 +985,22 @@ def test_runtime_contract_error_is_repaired_but_assertion_failure_is_not(tmp_pat
 
     monkeypatch.setattr(main, "run_target_tests", fake_tests)
     monkeypatch.setattr(main, "run_harbor_verifier", lambda *a, **k: dict(_FAKE_HARBOR_RESULT))
-    monkeypatch.setattr(translate_batch, "_call_model", lambda messages: {
-        "content": json.dumps({
-            "create_files": {} if "REPAIR REQUEST" in messages[0]["content"] else {"calc.py": "def add(a, b): return a + b\n"},
-            "edits": [],
-            "implemented": [key],
-        }),
-        "finish_reason": "stop"})
+    monkeypatch.setattr(
+        translate_batch,
+        "_call_model",
+        lambda messages: {
+            "content": json.dumps(
+                {
+                    "create_files": {}
+                    if "REPAIR REQUEST" in messages[0]["content"]
+                    else {"calc.py": "def add(a, b): return a + b\n"},
+                    "edits": [],
+                    "implemented": [key],
+                }
+            ),
+            "finish_reason": "stop",
+        },
+    )
 
     assert main.run_repository(settings)["status"] == "passed"
     assert len(attempts) == 2
@@ -999,12 +1128,7 @@ def test_rust_runtime_panic_diagnostics_keep_payload_and_context(tmp_path):
     test_rs = tmp_path / "tests/public_tests/test_demo.rs"
     test_rs.parent.mkdir(parents=True)
     test_rs.write_text(
-        "line 1\n"
-        "line 2\n"
-        "line 3\n"
-        "panic!(\"unexpected\");\n"
-        "line 5\n"
-        "line 6\n",
+        'line 1\nline 2\nline 3\npanic!("unexpected");\nline 5\nline 6\n',
         encoding="utf-8",
     )
     lib_rs = tmp_path / "src/lib.rs"
@@ -1019,7 +1143,7 @@ def test_rust_runtime_panic_diagnostics_keep_payload_and_context(tmp_path):
         "\n"
         "---- batch_0::test_timer stdout ----\n"
         "thread 'batch_0::test_timer' (245) panicked at tests/public_tests/test_demo.rs:4:5:\n"
-        "unexpected line: \"Time spent: {0:.5f} s\"\n"
+        'unexpected line: "Time spent: {0:.5f} s"\n'
         "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n"
         "\n"
         "test result: FAILED. 0 passed; 1 failed; 0 ignored\n",
@@ -1048,7 +1172,9 @@ def test_diagnostics_capture_python_csharp_context_and_java_generic_lines(tmp_pa
     # Python pytest path:line: AssertionError
     py_test = tmp_path / "public_tests/test_gpu.py"
     py_test.parent.mkdir(parents=True)
-    py_test.write_text("l1\nl2\n# Every code 1..24 is registered\nassert 'CUDA_ERROR_' in msg\nl5\nl6\n", encoding="utf-8")
+    py_test.write_text(
+        "l1\nl2\n# Every code 1..24 is registered\nassert 'CUDA_ERROR_' in msg\nl5\nl6\n", encoding="utf-8"
+    )
     py_log = tmp_path / "py_fail.log"
     py_log.write_text(
         "E   assert 'CUDA_ERROR_' in ''\n"
@@ -1091,6 +1217,7 @@ def test_diagnostics_capture_python_csharp_context_and_java_generic_lines(tmp_pa
 
 def test_run_target_tests_timeout_attaches_repair_diagnostics(tmp_path, monkeypatch):
     import subprocess
+
     project = tmp_path / "target"
     logs = tmp_path / "logs"
     project.mkdir()
@@ -1108,8 +1235,13 @@ def test_run_target_tests_timeout_attaches_repair_diagnostics(tmp_path, monkeypa
     monkeypatch.setattr(validation, "_docker_run_tests", fake_docker)
     with pytest.raises(RuntimeError, match="timed out") as exc_info:
         validation.run_target_tests(
-            "Python", [{"filePath": "public_tests/test_pool.py", "name": "test_submit", "startLine": 1}],
-            tmp_path / "orig", project, logs, None, base_image="img:latest",
+            "Python",
+            [{"filePath": "public_tests/test_pool.py", "name": "test_submit", "startLine": 1}],
+            tmp_path / "orig",
+            project,
+            logs,
+            None,
+            base_image="img:latest",
         )
     diags = exc_info.value.repair_diagnostics
     assert any("AttributeError" in line for line in diags)
@@ -1131,14 +1263,16 @@ def test_contract_failure_and_test_failure_diagnostics_cover_all_languages(tmp_p
 
     assertion = tmp_path / "assertion.log"
     assertion.write_text(
-        "FAILED tests/test_calc.py::test_add\n"
-        "E   AssertionError: assert 3 == 4\n",
+        "FAILED tests/test_calc.py::test_add\nE   AssertionError: assert 3 == 4\n",
         encoding="utf-8",
     )
     assert "E   AssertionError: assert 3 == 4" in failure_diagnostics("Python", assertion)
 
     java_log = tmp_path / "java.log"
-    java_log.write_text("[ERROR] testAdd  Time elapsed: 0.01 s  <<< FAILURE!\norg.opentest4j.AssertionFailedError: expected: <3> but was: <4>\n", encoding="utf-8")
+    java_log.write_text(
+        "[ERROR] testAdd  Time elapsed: 0.01 s  <<< FAILURE!\norg.opentest4j.AssertionFailedError: expected: <3> but was: <4>\n",
+        encoding="utf-8",
+    )
     assert any("AssertionFailedError" in line for line in failure_diagnostics("Java", java_log))
 
     cs_log = tmp_path / "cs.log"
@@ -1150,7 +1284,9 @@ def test_contract_failure_and_test_failure_diagnostics_cover_all_languages(tmp_p
     assert failure_diagnostics("C++", cpp_log) == ["[  FAILED  ] CalcTest.Add (0 ms)"]
 
     rust_log = tmp_path / "rust.log"
-    rust_log.write_text("test tests::test_add ... FAILED\npanicked at src/lib.rs:3:5: assertion failed\n", encoding="utf-8")
+    rust_log.write_text(
+        "test tests::test_add ... FAILED\npanicked at src/lib.rs:3:5: assertion failed\n", encoding="utf-8"
+    )
     assert any("test tests::test_add ... FAILED" in line for line in failure_diagnostics("Rust", rust_log))
 
     unknown_log = tmp_path / "unknown.log"
@@ -1174,8 +1310,11 @@ def test_repair_rejects_missing_and_retries_instead_of_failing_the_repository(tm
 
     monkeypatch.setattr(main, "probe_compilation", fake_probe)
     monkeypatch.setattr(main, "run_harbor_verifier", lambda *a, **k: dict(_FAKE_HARBOR_RESULT))
-    monkeypatch.setattr(main, "run_target_tests", lambda *args, **kwargs: {
-        "passed_cases": [("public_tests/test_calc.py", "test_add")], "passed_instances": 1})
+    monkeypatch.setattr(
+        main,
+        "run_target_tests",
+        lambda *args, **kwargs: {"passed_cases": [("public_tests/test_calc.py", "test_add")], "passed_instances": 1},
+    )
 
     calls = []
 
@@ -1183,16 +1322,20 @@ def test_repair_rejects_missing_and_retries_instead_of_failing_the_repository(tm
         calls.append(messages)
         # First reply is initial translation; next is repair attempt containing deprecated missing field.
         if len(calls) == 1:
-            return {"content": json.dumps({"create_files": {"calc.py": "def add(a, b): return a + b\n"},
-                                           "edits": [], "implemented": [key]}),
-                    "finish_reason": "stop"}
+            return {
+                "content": json.dumps(
+                    {"create_files": {"calc.py": "def add(a, b): return a + b\n"}, "edits": [], "implemented": [key]}
+                ),
+                "finish_reason": "stop",
+            }
         if len(calls) == 2:
-            return {"content": json.dumps({"create_files": {}, "edits": [],
-                                           "missing": ["xworkflows::base"], "implemented": [key]}),
-                    "finish_reason": "stop"}
-        return {"content": json.dumps({"create_files": {}, "edits": [],
-                                       "implemented": [key]}),
-                "finish_reason": "stop"}
+            return {
+                "content": json.dumps(
+                    {"create_files": {}, "edits": [], "missing": ["xworkflows::base"], "implemented": [key]}
+                ),
+                "finish_reason": "stop",
+            }
+        return {"content": json.dumps({"create_files": {}, "edits": [], "implemented": [key]}), "finish_reason": "stop"}
 
     monkeypatch.setattr(translate_batch, "_call_model", respond)
 
@@ -1239,11 +1382,13 @@ def test_unified_monotonic_repair_round_across_compile_and_runtime_failure(tmp_p
     def respond(messages):
         calls.append(messages)
         return {
-            "content": json.dumps({
-                "create_files": {"calc.py": "def add(a, b): return a + b\n"} if len(calls) == 1 else {},
-                "edits": [],
-                "implemented": [key],
-            }),
+            "content": json.dumps(
+                {
+                    "create_files": {"calc.py": "def add(a, b): return a + b\n"} if len(calls) == 1 else {},
+                    "edits": [],
+                    "implemented": [key],
+                }
+            ),
             "finish_reason": "stop",
         }
 
@@ -1292,11 +1437,13 @@ def test_validated_files_rejects_invalid_unknown_and_duplicate_implemented_items
 
     def make_reply(items):
         return {
-            "content": json.dumps({
-                "create_files": {"src/TradingClient.cs": "public class TradingClient { public void Buy() {} }\n"},
-                "edits": [],
-                "implemented": items,
-            }),
+            "content": json.dumps(
+                {
+                    "create_files": {"src/TradingClient.cs": "public class TradingClient { public void Buy() {} }\n"},
+                    "edits": [],
+                    "implemented": items,
+                }
+            ),
             "finish_reason": "stop",
         }
 
@@ -1305,12 +1452,18 @@ def test_validated_files_rejects_invalid_unknown_and_duplicate_implemented_items
     with pytest.raises(ReplyFormatError, match="not in this batch's source_entries"):
         translate_batch.validated_files(
             make_reply([{"filePath": "src/TradingClient.cs", "name": "buy", "startLine": 27}]),
-            project, "C#", [entry], {},
+            project,
+            "C#",
+            [entry],
+            {},
         )
     with pytest.raises(ReplyFormatError, match="not in this batch's source_entries"):
         translate_batch.validated_files(
             make_reply([{"filePath": "src/App.java", "name": "other", "startLine": 1}]),
-            project, "C#", [entry], {},
+            project,
+            "C#",
+            [entry],
+            {},
         )
     with pytest.raises(ReplyFormatError, match="duplicate entry"):
         translate_batch.validated_files(make_reply([entry, entry]), project, "C#", [entry], {})
@@ -1369,8 +1522,10 @@ def test_last_empty_batch_repairs_when_reuse_previous_fails_with_diagnostics(tmp
             return {no: [key] if no == 1 else []}
 
         def extract_source(self, repo, funcs):
-            return {"entry_units": [{"filePath": "calc.py", "name": "add", "startLine": 1, "endLine": 2}],
-                    "dependencies": {"project": [], "external": []}}
+            return {
+                "entry_units": [{"filePath": "calc.py", "name": "add", "startLine": 1, "endLine": 2}],
+                "dependencies": {"project": [], "external": []},
+            }
 
     monkeypatch.setattr(main, "Localization", lambda cfg, **_: FakeLoc())
     monkeypatch.setattr(main, "find_target_dependencies", lambda *a, **k: [])
@@ -1397,16 +1552,32 @@ def test_last_empty_batch_repairs_when_reuse_previous_fails_with_diagnostics(tmp
     def fake_model(messages):
         llm_calls.append(messages)
         if len(llm_calls) == 1:
-            return {"content": json.dumps({
-                "create_files": {"src/lib.rs": "pub fn add(a: i32, b: i32) -> i32 { a + b }\n"},
-                "edits": [], "implemented": [key],
-            }), "finish_reason": "stop"}
-        return {"content": json.dumps({
-            "create_files": {},
-            "edits": [{"path": "src/lib.rs", "search": "pub fn add(a: i32, b: i32) -> i32 { a + b }",
-                       "replace": "pub fn add(a: i32, b: i32) -> i32 { a + b }\npub mod extra {}"}],
-            "implemented": [],
-        }), "finish_reason": "stop"}
+            return {
+                "content": json.dumps(
+                    {
+                        "create_files": {"src/lib.rs": "pub fn add(a: i32, b: i32) -> i32 { a + b }\n"},
+                        "edits": [],
+                        "implemented": [key],
+                    }
+                ),
+                "finish_reason": "stop",
+            }
+        return {
+            "content": json.dumps(
+                {
+                    "create_files": {},
+                    "edits": [
+                        {
+                            "path": "src/lib.rs",
+                            "search": "pub fn add(a: i32, b: i32) -> i32 { a + b }",
+                            "replace": "pub fn add(a: i32, b: i32) -> i32 { a + b }\npub mod extra {}",
+                        }
+                    ],
+                    "implemented": [],
+                }
+            ),
+            "finish_reason": "stop",
+        }
 
     monkeypatch.setattr(translate_batch, "_call_model", fake_model)
 
@@ -1438,8 +1609,11 @@ def test_configure_logging_and_phase_progress(tmp_path, monkeypatch, caplog):
         main._configure_logging()
         main._configure_logging()
         for pkg_logger, expected_level in ((trans_logger, logging.INFO), (loc_logger, logging.WARNING)):
-            stderr_handlers = [h for h in pkg_logger.handlers
-                               if isinstance(h, logging.StreamHandler) and getattr(h, "stream", None) is sys.stderr]
+            stderr_handlers = [
+                h
+                for h in pkg_logger.handlers
+                if isinstance(h, logging.StreamHandler) and getattr(h, "stream", None) is sys.stderr
+            ]
             assert len(stderr_handlers) == 1
             assert stderr_handlers[0].level == expected_level
             assert pkg_logger.level == expected_level
@@ -1467,8 +1641,11 @@ def test_file_tools_create_and_edit_contracts(tmp_path):
 
     # 1. create_file succeeds for new files and rejects existing paths with ReplyFormatError
     created_path, created_bytes = create_file(
-        "calc.py", "def add(a, b):\n    return a + b\n",
-        project=project, language="Python", existing_paths=set(),
+        "calc.py",
+        "def add(a, b):\n    return a + b\n",
+        project=project,
+        language="Python",
+        existing_paths=set(),
     )
     assert created_path == project / "calc.py"
     created_path.write_bytes(created_bytes)
@@ -1480,12 +1657,16 @@ def test_file_tools_create_and_edit_contracts(tmp_path):
     edited_path, edited_bytes = edit_file(
         "calc.py",
         [
-            {"path": "calc.py", "search": "def add(a, b):\n    return a + b",
-             "replace": "def add(a, b):\n    return a + b\n\ndef sub(a, b):\n    return a - b"},
-            {"path": "calc.py", "search": "def helper():\n    return 1",
-             "replace": "def helper():\n    return 2"},
+            {
+                "path": "calc.py",
+                "search": "def add(a, b):\n    return a + b",
+                "replace": "def add(a, b):\n    return a + b\n\ndef sub(a, b):\n    return a - b",
+            },
+            {"path": "calc.py", "search": "def helper():\n    return 1", "replace": "def helper():\n    return 2"},
         ],
-        project=project, language="Python", target_files=target_files,
+        project=project,
+        language="Python",
+        target_files=target_files,
     )
     assert edited_path == project / "calc.py"
     assert edited_bytes.decode("utf-8") == (
@@ -1494,30 +1675,50 @@ def test_file_tools_create_and_edit_contracts(tmp_path):
 
     # 3. Missing files, no match, and multiple matches raise ReplyFormatError
     with pytest.raises(ReplyFormatError, match="create_files"):
-        edit_file("missing.py", [{"path": "missing.py", "search": "a", "replace": "b"}],
-                  project=project, language="Python", target_files=target_files)
+        edit_file(
+            "missing.py",
+            [{"path": "missing.py", "search": "a", "replace": "b"}],
+            project=project,
+            language="Python",
+            target_files=target_files,
+        )
     with pytest.raises(ReplyFormatError, match="No matching search snippet"):
-        edit_file("calc.py", [{"path": "calc.py", "search": "not_here", "replace": "x"}],
-                  project=project, language="Python", target_files=target_files)
+        edit_file(
+            "calc.py",
+            [{"path": "calc.py", "search": "not_here", "replace": "x"}],
+            project=project,
+            language="Python",
+            target_files=target_files,
+        )
     dup_files = {"calc.py": "return 1\nother\nreturn 1\n"}
     with pytest.raises(ReplyFormatError, match="matched 2 times") as dup_exc:
-        edit_file("calc.py", [{"path": "calc.py", "search": "return 1", "replace": "return 2"}],
-                  project=project, language="Python", target_files=dup_files)
+        edit_file(
+            "calc.py",
+            [{"path": "calc.py", "search": "return 1", "replace": "return 2"}],
+            project=project,
+            language="Python",
+            target_files=dup_files,
+        )
     assert "lines 1, 3" in str(dup_exc.value)
     # Allow no-op edits (e.g., when a subsequent batch needs no change)
     _, noop_bytes = edit_file(
-        "calc.py", [{"path": "calc.py", "search": "def helper():\n    return 1", "replace": "def helper():\n    return 1"}],
-        project=project, language="Python", target_files=target_files,
+        "calc.py",
+        [{"path": "calc.py", "search": "def helper():\n    return 1", "replace": "def helper():\n    return 1"}],
+        project=project,
+        language="Python",
+        target_files=target_files,
     )
     assert noop_bytes.decode("utf-8") == target_files["calc.py"]
 
     # 4. validated_files forbids placing the same path in both create_files and edits
     overlap_reply = {
-        "content": json.dumps({
-            "create_files": {"calc.py": "def a(): pass\n"},
-            "edits": [{"path": "calc.py", "search": "def add", "replace": "def sub"}],
-            "implemented": [],
-        }),
+        "content": json.dumps(
+            {
+                "create_files": {"calc.py": "def a(): pass\n"},
+                "edits": [{"path": "calc.py", "search": "def add", "replace": "def sub"}],
+                "implemented": [],
+            }
+        ),
         "finish_reason": "stop",
     }
     with pytest.raises(ReplyFormatError, match="both create_files and edits"):
@@ -1528,8 +1729,13 @@ def test_file_tools_create_and_edit_contracts(tmp_path):
         with pytest.raises(ReplyFormatError, match="read-only test directories"):
             create_file(readonly_path, "int x;\n", project=project, language="C++", existing_paths=set())
     with pytest.raises(ReplyFormatError) as exc_info:
-        create_file("src/CMakeLists.txt", "cmake_minimum_required(VERSION 3.16)\n",
-                    project=project, language="C++", existing_paths=set())
+        create_file(
+            "src/CMakeLists.txt",
+            "cmake_minimum_required(VERSION 3.16)\n",
+            project=project,
+            language="C++",
+            existing_paths=set(),
+        )
     msg = str(exc_info.value)
     assert ".cpp" in msg and ".h" in msg and "CMakeLists.txt" in msg
 
@@ -1586,9 +1792,13 @@ def test_run_repositories_all_projects_lists_sorted_harbor_tasks(tmp_path, monke
 
     calls = []
     monkeypatch.setattr(main, "load_model_settings", lambda: {"model": "provider/test-model"})
-    monkeypatch.setattr(main, "run_repository", lambda cfg: (
-        calls.append(cfg["dataset"]["repository"]) or {"status": "passed", "harbor_verification": {"reward": 0.0}}
-    ))
+    monkeypatch.setattr(
+        main,
+        "run_repository",
+        lambda cfg: (
+            calls.append(cfg["dataset"]["repository"]) or {"status": "passed", "harbor_verification": {"reward": 0.0}}
+        ),
+    )
 
     settings = {
         "dataset": {
@@ -1624,7 +1834,14 @@ def test_main_cli_overrides_and_exit_code(tmp_path, monkeypatch, capsys):
     def fake_run(cfg):
         seen["source_lang"] = cfg["dataset"]["source_lang"]
         seen["target_lang"] = cfg["dataset"]["target_lang"]
-        return {"translation_pair": "Python_to_Rust", "total": 1, "passed": [], "failed": ["demo"], "skipped": [], "results": {}}
+        return {
+            "translation_pair": "Python_to_Rust",
+            "total": 1,
+            "passed": [],
+            "failed": ["demo"],
+            "skipped": [],
+            "results": {},
+        }
 
     monkeypatch.setattr(main, "run_repositories", fake_run)
     monkeypatch.setattr(main, "_configure_logging", lambda: None)
@@ -1722,11 +1939,28 @@ def test_main_all_pairs_switch_and_cli_override(tmp_path, monkeypatch, capsys):
 
     def fake_all_pairs(cfg):
         events.append(("all_pairs", cfg["dataset"]["all_pairs"]))
-        return {"pairs": ["Java_to_Python"], "total": 1, "passed": 0, "failed": 1, "skipped": 0, "private_passed": 0, "pair_summaries": {}}
+        return {
+            "pairs": ["Java_to_Python"],
+            "total": 1,
+            "passed": 0,
+            "failed": 1,
+            "skipped": 0,
+            "private_passed": 0,
+            "pair_summaries": {},
+        }
 
     def fake_single(cfg):
-        events.append(("single", cfg["dataset"]["source_lang"], cfg["dataset"]["target_lang"], cfg["dataset"]["all_pairs"]))
-        return {"translation_pair": "Python_to_Rust", "total": 1, "passed": ["demo"], "failed": [], "skipped": [], "results": {}}
+        events.append(
+            ("single", cfg["dataset"]["source_lang"], cfg["dataset"]["target_lang"], cfg["dataset"]["all_pairs"])
+        )
+        return {
+            "translation_pair": "Python_to_Rust",
+            "total": 1,
+            "passed": ["demo"],
+            "failed": [],
+            "skipped": [],
+            "results": {},
+        }
 
     monkeypatch.setattr(main, "run_all_pairs", fake_all_pairs)
     monkeypatch.setattr(main, "run_repositories", fake_single)
@@ -1774,8 +2008,11 @@ def test_run_repository_writes_unified_run_log_and_metrics(tmp_path, monkeypatch
                 [{"role": "user", "content": "translate"}],
                 lambda r: r,
                 "translation",
-                send=lambda _m: {"content": "{}", "finish_reason": "stop",
-                                 "usage": {"prompt_tokens": 100, "completion_tokens": 40, "total_tokens": 140}},
+                send=lambda _m: {
+                    "content": "{}",
+                    "finish_reason": "stop",
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 40, "total_tokens": 140},
+                },
             )
         target = candidate / "calc.py"
         target.write_text("def add(a, b): return a + b\n", encoding="utf-8")
@@ -1785,14 +2022,17 @@ def test_run_repository_writes_unified_run_log_and_metrics(tmp_path, monkeypatch
     monkeypatch.setattr(main, "probe_compilation", lambda *args, **kwargs: [])
     monkeypatch.setattr(main, "run_target_tests", lambda *args, **kwargs: {"passed_cases": [], "passed_instances": 1})
     monkeypatch.setattr(
-        main, "run_harbor_verifier",
+        main,
+        "run_harbor_verifier",
         lambda *args, **kwargs: {"reward": 1.0, "passed": True, "staged_files": ["calc.py"]},
     )
 
-    pair_summary = main.run_repositories({
-        **settings,
-        "dataset": {**settings["dataset"], "all_projects": False, "projects": ["demo"]},
-    })
+    pair_summary = main.run_repositories(
+        {
+            **settings,
+            "dataset": {**settings["dataset"], "all_projects": False, "projects": ["demo"]},
+        }
+    )
     repo_logs = Path(settings["output_dir"]) / "test-model/logs/Java_to_Python/demo"
     run_log = (repo_logs / "run.log").read_text(encoding="utf-8")
     assert not (repo_logs / "localization.log").exists()
@@ -1816,9 +2056,11 @@ def test_run_repository_writes_unified_run_log_and_metrics(tmp_path, monkeypatch
     assert pair_summary["metrics"]["repair_rounds"] == 0
     assert pair_summary["metrics"]["elapsed_seconds"] >= 0.0
 
-    all_summary = main.run_all_pairs({
-        **settings,
-        "dataset": {**settings["dataset"], "all_pairs": True},
-    })
+    all_summary = main.run_all_pairs(
+        {
+            **settings,
+            "dataset": {**settings["dataset"], "all_pairs": True},
+        }
+    )
     assert all_summary["metrics"]["total_tokens"] == 0  # skipped existing workspace
     assert all_summary["skipped"] == 1

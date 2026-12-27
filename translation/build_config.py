@@ -1,10 +1,9 @@
 """Inherit build configuration from Harbor tasks and generate Rust batch test entries."""
 
 import json
-from pathlib import Path
 import re
 import shutil
-
+from pathlib import Path
 
 BUILD_FILES = {
     "Python": ("pytest.ini", "requirements.txt"),
@@ -20,8 +19,7 @@ _CARGO_HEADER_RE = re.compile(r"^\s*\[")
 
 def rust_modules(cases: list[dict]) -> dict[str, str]:
     """Map Rust test file paths to stable module names matching Cargo test output."""
-    return {name: f"batch_{index}"
-            for index, name in enumerate(sorted({case["filePath"] for case in cases}))}
+    return {name: f"batch_{index}" for index, name in enumerate(sorted({case["filePath"] for case in cases}))}
 
 
 def _strip_cargo_test_targets(text: str) -> str:
@@ -49,7 +47,11 @@ def _rust_batch_cargo_toml(raw_toml: str) -> str:
 
 
 def prepare_target_test_config(
-    language: str, cases: list[dict], project: Path, *, original_tests: Path,
+    language: str,
+    cases: list[dict],
+    project: Path,
+    *,
+    original_tests: Path,
 ) -> dict[str, str]:
     """Copy task build files (generating tests/public_batch.rs for Rust) and return read-only text."""
     if language not in BUILD_FILES:
@@ -82,7 +84,7 @@ def prepare_target_test_config(
             if not (project / name).is_file():
                 raise ValueError(f"Rust public test entry file is missing from this batch: {name}")
         batch_entry = "".join(
-            f'#[path = {json.dumps(Path(name).relative_to("tests").as_posix())}]\nmod {module};\n'
+            f"#[path = {json.dumps(Path(name).relative_to('tests').as_posix())}]\nmod {module};\n"
             for name, module in modules.items()
         )
         entry_path = project / "tests/public_batch.rs"

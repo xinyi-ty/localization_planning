@@ -1,12 +1,12 @@
 """Execute offline Docker public tests and verify reported test-case outcomes."""
 
-from collections import Counter
-from collections.abc import Iterator
-from pathlib import Path
 import re
 import shlex
 import subprocess
 import xml.etree.ElementTree as ET
+from collections import Counter
+from collections.abc import Iterator
+from pathlib import Path
 
 from localization.codegraph import CodeGraph, request_scope
 from localization.config import SDK_LANGUAGES, public_directories
@@ -39,14 +39,17 @@ def _python_scope(file: Path, classname: str) -> str:
         if classname == module:
             return file_posix
         if classname.startswith(module + "."):
-            owner = classname[len(module) + 1:]
+            owner = classname[len(module) + 1 :]
             return f"{file_posix}::{owner}"
     return file_posix
 
 
 @request_scope
 def expected_tests(
-    language: str, cases: list[dict], original_tests: Path, graph: CodeGraph,
+    language: str,
+    cases: list[dict],
+    original_tests: Path,
+    graph: CodeGraph,
 ) -> Counter[TestIdentity]:
     """Build expected test-case multiset aligned with each target runner's report format."""
     modules = rust_modules(cases) if language == "Rust" else {}
@@ -97,8 +100,9 @@ def xml_results(language: str, reports: list[Path], project: Path) -> Iterator[t
     for report in reports:
         root = ET.parse(report).getroot()
         if language == "C#":
-            definitions = {node.attrib["id"]: node.find("{*}TestMethod").attrib
-                           for node in root.findall(".//{*}UnitTest")}
+            definitions = {
+                node.attrib["id"]: node.find("{*}TestMethod").attrib for node in root.findall(".//{*}UnitTest")
+            }
             for row in root.findall(".//{*}UnitTestResult"):
                 method = definitions[row.attrib["testId"]]
                 classname = method["className"].split(",", 1)[0].replace("+", ".")
@@ -111,7 +115,11 @@ def xml_results(language: str, reports: list[Path], project: Path) -> Iterator[t
             if language == "Python":
                 path = Path(row.attrib["file"])
                 if path.is_absolute():
-                    path = path.relative_to("/workspace") if path.is_relative_to("/workspace") else path.relative_to(project)
+                    path = (
+                        path.relative_to("/workspace")
+                        if path.is_relative_to("/workspace")
+                        else path.relative_to(project)
+                    )
                 scope = _python_scope(path, row.attrib.get("classname", ""))
                 key = (scope, normalized_name(name))
             elif language == "Java":
@@ -121,9 +129,11 @@ def xml_results(language: str, reports: list[Path], project: Path) -> Iterator[t
                 # Parameterized suites appear as Prefix/Suite, optionally with a trailing numeric type index.
                 suite_name = suite[-2] if suite[-1].isdigit() and len(suite) > 1 else suite[-1]
                 key = (suite_name, name.split("/", 1)[0])
-            passed = (not any(row.find(status) is not None for status in ("failure", "error", "skipped"))
-                      and row.attrib.get("status") not in {"notrun", "disabled"}
-                      and row.attrib.get("result") not in {"skipped", "suppressed"})
+            passed = (
+                not any(row.find(status) is not None for status in ("failure", "error", "skipped"))
+                and row.attrib.get("status") not in {"notrun", "disabled"}
+                and row.attrib.get("result") not in {"skipped", "suppressed"}
+            )
             yield key, passed
 
 
@@ -173,12 +183,26 @@ def _docker_run_tests(
     """Execute docker/run_tests.sh in an offline base image and log stdout/stderr."""
     script = Path(__file__).resolve().parents[1] / "docker" / "run_tests.sh"
     command = [
-        "docker", "run", "--rm", "--pull", "never", "--network", "none",
-        "--mount", f"type=bind,source={project},target=/target_project,readonly",
+        "docker",
+        "run",
+        "--rm",
+        "--pull",
+        "never",
+        "--network",
+        "none",
+        "--mount",
+        f"type=bind,source={project},target=/target_project,readonly",
         *extra_mounts,
-        "--mount", f"type=bind,source={script},target=/run_tests.sh,readonly",
-        "--workdir", "/workspace", base_image,
-        "bash", "/run_tests.sh", language, *extra_args, *case_files,
+        "--mount",
+        f"type=bind,source={script},target=/run_tests.sh,readonly",
+        "--workdir",
+        "/workspace",
+        base_image,
+        "bash",
+        "/run_tests.sh",
+        language,
+        *extra_args,
+        *case_files,
     ]
     with log.open("w", encoding="utf-8") as stream:
         stream.write(f"$ {shlex.join(command)}\n")
@@ -193,13 +217,23 @@ def _docker_run_tests(
 
 
 def probe_compilation(
-    language: str, cases: list[dict], project: Path, logs: Path, *, base_image: str,
+    language: str,
+    cases: list[dict],
+    project: Path,
+    logs: Path,
+    *,
+    base_image: str,
 ) -> list[str]:
     """Run compile/collect probe only; return extracted diagnostics or empty list on success."""
     log = logs / "probe.log"
     exc = _docker_run_tests(
-        language, sorted({case["filePath"] for case in cases}), project, log,
-        base_image=base_image, extra_args=("probe",), label="Compile probe",
+        language,
+        sorted({case["filePath"] for case in cases}),
+        project,
+        log,
+        base_image=base_image,
+        extra_args=("probe",),
+        label="Compile probe",
     )
     if exc is None:
         return []
@@ -223,7 +257,10 @@ def run_target_tests(
     expected = expected_tests(language, cases, original_tests, graph)
     log = logs / "tests.log"
     exc = _docker_run_tests(
-        language, sorted({case["filePath"] for case in cases}), project, log,
+        language,
+        sorted({case["filePath"] for case in cases}),
+        project,
+        log,
         base_image=base_image,
         extra_mounts=("--mount", f"type=bind,source={logs},target=/test_logs"),
         label="Container public tests",

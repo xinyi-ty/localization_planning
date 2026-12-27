@@ -1,8 +1,8 @@
 """Stage target candidate directories and atomically publish verified batches."""
 
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
-import shutil
 
 from localization.codegraph import SymbolIdentity, symbol_identity
 
@@ -58,7 +58,9 @@ def publish_project(candidate: Path, project: Path, previous: Path) -> None:
             try:
                 previous.rename(project)
             except OSError as restore_error:
-                exc.add_note(f"Failed to restore published directory; previous batch remains at {previous}: {restore_error}")
+                exc.add_note(
+                    f"Failed to restore published directory; previous batch remains at {previous}: {restore_error}"
+                )
         raise
 
 

@@ -1,6 +1,6 @@
 """System prompts and message builders for planning, assembly, and mapping review."""
-import json
 
+import json
 
 PURE_PLAN_PROMPT = """Plan fine-grained incremental translation batches from public tests.
 Use language to interpret framework conventions, cases as the authoritative inventory (by integer number), and files as the complete original test source.
@@ -122,6 +122,6 @@ Omit Markdown fences, explanations, and any extra text. If asked to correct a fo
 def build_messages(system_prompt: str, payload: dict) -> list[dict[str, str]]:
     """Combine system instructions with a JSON-serialized dynamic payload."""
     return [
-        {'role': 'system', 'content': system_prompt},
-        {'role': 'user', 'content': json.dumps(payload, ensure_ascii=False)},
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
     ]

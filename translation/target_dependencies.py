@@ -10,8 +10,13 @@ from localization.public_test_analysis import indexed_test_key
 
 @request_scope
 def find_target_dependencies(
-    graph: CodeGraph, language: str, original_tests: Path, project: Path,
-    cases: list[dict], test_paths: list[Path], business_files: set[str],
+    graph: CodeGraph,
+    language: str,
+    original_tests: Path,
+    project: Path,
+    cases: list[dict],
+    test_paths: list[Path],
+    business_files: set[str],
 ) -> list[dict]:
     """Query assembled test positions in candidate project; report original 3-tuple keys."""
     graph.prepare(project, SDK_LANGUAGES[language])
@@ -31,12 +36,14 @@ def find_target_dependencies(
         if len(candidates) > 1:
             # Assembly can shift line numbers; disambiguate using source text and enclosing containers.
             original_source = graph.content(origin, node=original_key)["source"].strip()
-            candidates = [key for key in candidates
-                          if graph.content(project, node=key)["source"].strip() == original_source]
+            candidates = [
+                key for key in candidates if graph.content(project, node=key)["source"].strip() == original_source
+            ]
             if len(candidates) > 1:
                 original_containers = [c["name"] for c in graph.location(origin, original_key)["containers"]]
                 candidates = [
-                    key for key in candidates
+                    key
+                    for key in candidates
                     if [c["name"] for c in graph.location(project, key)["containers"]] == original_containers
                 ]
         if len(candidates) != 1:

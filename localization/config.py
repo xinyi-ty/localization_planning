@@ -1,18 +1,37 @@
 """Shared configuration loading, language routing, and dataset path resolution."""
-from dataclasses import dataclass
+
 import os
-from pathlib import Path
 import tomllib
+from dataclasses import dataclass
+from pathlib import Path
 
 import yaml
 
-ALIASES = {"python": "Python", "java": "Java", "c#": "C#", "csharp": "C#",
-           "c++": "C++", "cpp": "C++", "rust": "Rust"}
+ALIASES = {"python": "Python", "java": "Java", "c#": "C#", "csharp": "C#", "c++": "C++", "cpp": "C++", "rust": "Rust"}
 SDK_LANGUAGES = {"Python": "python", "Java": "java", "C#": "csharp", "C++": "cpp", "Rust": "rust"}
-PAIRS = {"C#_to_Java", "C++_to_Python", "Java_to_C#", "Java_to_Python",
-         "Python_to_C++", "Python_to_Java", "Python_to_Rust"}
+PAIRS = {
+    "C#_to_Java",
+    "C++_to_Python",
+    "Java_to_C#",
+    "Java_to_Python",
+    "Python_to_C++",
+    "Python_to_Java",
+    "Python_to_Rust",
+}
 # Shared exclusion list for test discovery and resource copying.
-SKIP = {".git", ".codegraph", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", ".ruff_cache", "target", "bin", "obj"}
+SKIP = {
+    ".git",
+    ".codegraph",
+    ".venv",
+    "venv",
+    "node_modules",
+    "__pycache__",
+    ".pytest_cache",
+    ".ruff_cache",
+    "target",
+    "bin",
+    "obj",
+}
 
 
 def load_config(path: str | Path | None = None) -> dict:
