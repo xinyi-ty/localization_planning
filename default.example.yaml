@@ -1,5 +1,7 @@
 dataset:
   path: /path/to/dataset
+  # true：串行运行数据集下全部翻译对及其可用仓库（忽略 source_lang、target_lang、all_projects 和 projects）
+  all_pairs: false
   source_lang: Java
   target_lang: Python
   # true：串行运行当前翻译对下的全部仓库；false：仅运行 projects 中明确列出的仓库

@@ -7,7 +7,7 @@ Use language to interpret framework conventions, cases as the authoritative inve
 
 Planning rules
 1. Respect public_test_dependencies: for each {case, requires} pair, put requires in the same or an earlier batch.
-2. Split into small, independently verifiable increments (prefer 1 to 3 cases per batch; separate distinct functions, test files, or progressive behaviors). Keep cases together only when they share inseparable fixtures, initialization, or tight coupling, and merge static-only checks (imports, constants, metadata, file existence) into the first business batch.
+2. Group closely related cases (such as tests covering the same function, class, or shared setup) into small, independently verifiable incremental batches (typically 1 to 3 cases per batch), ordered from foundational functionality to higher-level behaviors.
 3. Verify every case appears exactly once across all batches and every cumulative round can load and run cleanly.
 
 Output contract
@@ -119,7 +119,7 @@ Example: [{"number": 1, "selected": true, "reason": "Both tests verify splitting
 Omit Markdown fences, explanations, and any extra text. If asked to correct a format error, return the complete array again with every candidate."""
 
 
-def build_messages(system_prompt, payload):
+def build_messages(system_prompt: str, payload: dict) -> list[dict[str, str]]:
     """组装任务规则与动态输入，原文随 JSON 一同发送。"""
     return [
         {'role': 'system', 'content': system_prompt},

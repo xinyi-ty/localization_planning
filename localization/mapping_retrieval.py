@@ -20,7 +20,7 @@ COMMON_SYMBOLS = {
     'return', 'import', 'from', 'using', 'include', 'string', 'str', 'int', 'bool',
     'float', 'list', 'dict', 'set', 'map', 'vec', 'option', 'result', 'error',
     'exception', 'value', 'object', 'args', 'kwargs', 'expected', 'actual',
-    'run', 'get', 'set', 'new', 'init', 'main', 'setup', 'teardown',
+    'run', 'get', 'new', 'init', 'main', 'setup', 'teardown',
 }
 
 

@@ -5,7 +5,6 @@ from functools import cache
 import json
 import logging
 from pathlib import Path, PurePosixPath
-import re
 from typing import TYPE_CHECKING
 
 import torch
@@ -35,22 +34,6 @@ def test_context(analysis: dict, case: dict, graph: CodeGraph) -> str:
     units = {unit_identity(unit): unit for unit in analysis['units']}
     selected = required_units(analysis, [case['case']], graph)
     file = case['case']['filePath']
-    same_file_helpers = [unit for unit in analysis['units']
-                         if unit['filePath'] == file and unit['kind'] != 'test']
-    # 仅补充被当前用例或已选辅助函数通过标识符或注解字符串引用的同文件辅助定义。
-    added = True
-    while added:
-        added = False
-        referenced = {
-            token
-            for uid in selected
-            for token in re.findall(r'\b[A-Za-z_]\w*\b', units[uid]['source'])
-        }
-        for helper in same_file_helpers:
-            uid = unit_identity(helper)
-            if uid not in selected and helper['name'] in referenced:
-                selected.update(required_units(analysis, [], graph, extra_units={uid}))
-                added = True
     sections = [f"Test case: {test_label(case)}\n{units[unit_identity(case['unit'])]['source']}"]
     for identity in sorted(selected - {unit_identity(case['unit'])}):
         unit = units[identity]

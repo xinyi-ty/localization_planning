@@ -117,10 +117,8 @@ def _collect_matching_lines(
                 in_rust_error = False
                 rust_panic_lines = 5
             elif rust_panic_lines > 0 and not (
-                stripped.startswith("note: run with `RUST_BACKTRACE")
-                or stripped.startswith("---- ")
+                stripped.startswith(("note: run with `RUST_BACKTRACE", "---- ", "test result:"))
                 or stripped == "failures:"
-                or stripped.startswith("test result:")
             ):
                 rust_panic_lines -= 1
             elif not (in_rust_error and RUST_CONTEXT.search(stripped)) and not any(
@@ -148,8 +146,7 @@ def _resolve_diagnostic_file(raw_path: str, project_root: Path) -> tuple[str, Pa
         if cleaned.startswith(prefix):
             cleaned = cleaned[len(prefix):]
             break
-    if cleaned.startswith("./"):
-        cleaned = cleaned[2:]
+    cleaned = cleaned.removeprefix("./")
     candidate = Path(cleaned)
     resolved = candidate.resolve() if candidate.is_absolute() else (project_root / candidate).resolve()
     if not resolved.is_relative_to(project_root) or not resolved.is_file():

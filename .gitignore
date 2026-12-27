@@ -1,14 +1,24 @@
+# Local secrets and runtime configs
 /.env
+/default.yaml
+
+# Python environments and caches
 /.venv/
 __pycache__/
 *.py[cod]
 *.egg-info/
-/default.yaml
+/.pytest_cache/
+/.ruff_cache/
+
+# Datasets (distributed separately) and experiment artifacts
 /dataset/
+/harbor_dataset/
 /translation/output/
 /results/
-/harbor_dataset/
-/harbor/harbor_jobs*/
-/harbor/docker_base/rust/warmup_locks/
+/docker/base/rust/warmup_locks/
+
+# Internal development notes
+/AGENTS.md
 /上游问题记录.md
 /翻译测试问题汇总.md
+/问题数据集.md

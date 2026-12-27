@@ -11,7 +11,7 @@ from . import llm
 from .assembly_constraints import prepare_round
 from .assembly_render import render_ranges
 from .codegraph import CodeGraph, GraphError, request_scope
-from .file_context import SourceText, check_snapshot, prompt_files, snapshot_roots
+from .file_context import SourceText, check_snapshot, snapshot_roots
 from .prompts import RANGE_ASSEMBLY_PROMPT, build_messages
 from .public_test_analysis import analyze_tests, test_label, unit_identity
 from .public_test_plan import finalize_batches

@@ -1,5 +1,4 @@
 """批次源码与测试文本切片（含预算裁剪）及产出文件格式/安全合同校验。"""
-import logging
 from pathlib import Path
 
 from localization.codegraph import symbol_identity, symbol_key
@@ -9,7 +8,6 @@ from localization.llm import ReplyFormatError, json_response
 from .file_tools import SOURCE_LAYOUTS, create_file, edit_file
 
 
-logger = logging.getLogger(__name__)
 MAX_RESOURCE_TEXT_BYTES = 16_384
 MAX_SOURCE_CONTEXT_CHARS = 60_000
 
@@ -92,7 +90,7 @@ def test_texts(
 
 
 def validated_files(
-    response: dict, project: Path, language: str, number: int,
+    response: dict, project: Path, language: str,
     entries: list[dict], target_files: dict[str, str],
 ) -> tuple[dict[Path, bytes], list[dict]]:
     """校验增量协议（create_files + edits）并生成最终待写入的业务源码字节流。"""
@@ -137,20 +135,21 @@ def validated_files(
     if not isinstance(implemented, list):
         raise ReplyFormatError("implemented 须为源函数定位键列表")
     known_entries = {symbol_identity(key) for key in entries}
-    confirmed, valid_implemented, ignored = set(), [], []
+    confirmed, valid_implemented = set(), []
     for item in implemented:
         if (not isinstance(item, dict) or set(item) != {"name", "filePath", "startLine"}
                 or not isinstance(item["name"], str) or not isinstance(item["filePath"], str)
                 or type(item["startLine"]) is not int):
-            ignored.append(item)
-            continue
-        key = symbol_key(item)
+            raise ReplyFormatError(f"implemented 项须为含 name、filePath、startLine 的源函数定位键：{item!r}")
+        try:
+            key = symbol_key(item)
+        except ValueError as exc:
+            raise ReplyFormatError(f"implemented 项定位键无效：{exc}") from exc
         identity = symbol_identity(key)
-        if identity not in known_entries or identity in confirmed:
-            ignored.append(item)
-            continue
+        if identity not in known_entries:
+            raise ReplyFormatError(f"implemented 包含非本批 source_entries 的项：{key}")
+        if identity in confirmed:
+            raise ReplyFormatError(f"implemented 包含重复项：{key}")
         confirmed.add(identity)
         valid_implemented.append(key)
-    if ignored:
-        logger.warning("第 %s 批翻译回复包含无效或重复 implemented 项，已忽略：%s", number, ignored)
     return produced, valid_implemented

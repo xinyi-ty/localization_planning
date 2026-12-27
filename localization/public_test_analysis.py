@@ -6,7 +6,7 @@ from pathlib import Path
 
 from .codegraph import CodeGraph, SymbolIdentity, index_key, rebase_key, symbol_identity, symbol_key
 from .config import SDK_LANGUAGES, public_directories, language as normalize_language
-from .file_context import SourceText, create_snapshot, check_snapshot, snapshot_roots
+from .file_context import SourceText, create_snapshot, snapshot_roots
 
 
 # 实例化与引用关系指向类型声明，这些声明不在 getAllFunctions 返回的函数单元中。
@@ -23,15 +23,15 @@ def reference_identity(ref: dict) -> SymbolIdentity:
     return symbol_identity(ref)
 
 
-def unit_reference(unit):
+def unit_reference(unit: dict) -> dict:
     return {key: unit[key] for key in ('filePath', 'startLine', 'endLine', 'startByte', 'endByte')}
 
 
-def unit_identity(unit):
+def unit_identity(unit: dict) -> tuple[str, int, int]:
     return unit['filePath'], unit['startByte'], unit['endByte']
 
 
-def is_test(node):
+def is_test(node: dict) -> bool:
     """按上游 testIdentity 识别测试用例。"""
     identity = node.get('testIdentity')
     return isinstance(identity, dict) and identity.get('role') == 'case'
@@ -160,12 +160,12 @@ def indexed_test_key(graph: CodeGraph, project: Path, case: dict) -> tuple[Path,
     return origin, matches[0]
 
 
-def test_label(row):
+def test_label(row: dict) -> str:
     identity = row.get('testIdentity')
     return identity['displayName'] if identity else row['case']['name']
 
 
-def call_evidence(node, response):
+def call_evidence(node: dict, response: dict) -> list[dict]:
     """记录已解析的装饰与实例化关系，供核验引用。"""
     return [{'kind': kind, 'source': symbol_key(node), 'target': symbol_key(target)}
             for kind, field in (('decorates', 'decorators'), ('instantiates', 'instantiates'))
@@ -201,7 +201,7 @@ def _test_calls(analysis, graph):
     return dict(calls), evidence, dict(targets)
 
 
-def unit_evidence(analysis, selected):
+def unit_evidence(analysis: dict, selected: Iterable[tuple[str, int, int]]) -> list[dict]:
     return [row for unit in sorted(selected) for row in analysis['call_evidence'].get(unit, ())]
 
 

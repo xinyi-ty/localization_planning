@@ -10,7 +10,7 @@ import shutil
 import sys
 
 from localization import Localization
-from localization.config import list_harbor_repositories, load_config, load_harbor_task, pair_name, public_directories
+from localization.config import PAIRS, list_harbor_repositories, load_config, load_harbor_task, pair_name, public_directories
 from localization.llm import load_model_settings
 
 from .build_config import prepare_target_test_config
@@ -474,6 +474,60 @@ def run_repositories(config: dict) -> dict:
     return summary
 
 
+def run_all_pairs(config: dict) -> dict:
+    """按翻译对名称顺序串行运行数据集下全部可用翻译对及其仓库，并输出总汇总。"""
+    dataset = config["dataset"]
+    dataset_root = Path(dataset["path"]).expanduser().resolve()
+    if not dataset_root.is_dir():
+        raise ValueError(f"数据集目录不存在：{dataset_root}")
+    pairs = [pair for pair in sorted(PAIRS) if (dataset_root / pair).is_dir()]
+    if not pairs:
+        raise ValueError(f"数据集目录下未找到支持的翻译对目录：{dataset_root}")
+
+    pair_summaries: dict[str, dict] = {}
+    total = passed = failed = skipped = private_passed = 0
+    for index, pair in enumerate(pairs, 1):
+        source_lang, target_lang = pair.split("_to_")
+        logger.info("[翻译对 %d/%d] 开始运行 %s", index, len(pairs), pair)
+        pair_config = {
+            **config,
+            "dataset": {
+                **dataset,
+                "source_lang": source_lang,
+                "target_lang": target_lang,
+                "all_projects": True,
+                "all_pairs": False,
+            },
+        }
+        pair_summary = run_repositories(pair_config)
+        pair_summaries[pair] = pair_summary
+        total += pair_summary["total"]
+        passed += len(pair_summary["passed"])
+        failed += len(pair_summary["failed"])
+        skipped += len(pair_summary["skipped"])
+        private_passed += sum(
+            1 for item in pair_summary["results"].values() if item.get("reward") == 1.0
+        )
+
+    summary = {
+        "pairs": pairs,
+        "total": total,
+        "passed": passed,
+        "failed": failed,
+        "skipped": skipped,
+        "private_passed": private_passed,
+        "pair_summaries": pair_summaries,
+    }
+    logs_root = (Path(config["output_dir"]).expanduser() / _model_dir_name()).resolve() / "logs"
+    logs_root.mkdir(parents=True, exist_ok=True)
+    write_summary(logs_root / "all_pairs_summary.json", summary)
+    logger.info(
+        "[全部翻译对] 串行任务结束：总计 %d，成功 %d（私测通过 %d），失败 %d，跳过 %d",
+        total, passed, private_passed, failed, skipped,
+    )
+    return summary
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default=None, help="配置文件路径（默认读取项目根目录 default.yaml）")
@@ -487,7 +541,11 @@ def main(argv: list[str] | None = None) -> None:
     if args.source_lang and args.target_lang:
         config["dataset"]["source_lang"] = args.source_lang
         config["dataset"]["target_lang"] = args.target_lang
-    summary = run_repositories(config)
+        config["dataset"]["all_pairs"] = False
+    all_pairs = config["dataset"].get("all_pairs", False)
+    if type(all_pairs) is not bool:
+        raise ValueError("dataset.all_pairs 须为布尔值（true 或 false）")
+    summary = run_all_pairs(config) if all_pairs else run_repositories(config)
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     if summary["failed"]:
         sys.exit(1)

@@ -56,7 +56,6 @@ def _request_files(
     messages: list[dict[str, str]],
     project: Path,
     target_language: str,
-    number: int,
     entries: list[dict],
     target_files: dict[str, str],
     logs: Path,
@@ -91,7 +90,7 @@ def _request_files(
 
     def validate(response: dict) -> tuple[dict[Path, bytes], list[dict]]:
         return validated_files(
-            response, project, target_language, number, entries, target_files,
+            response, project, target_language, entries, target_files,
         )
 
     (files, implemented), _ = request_with_feedback(messages, validate, "翻译", max_retries=2, send=send)
@@ -118,7 +117,7 @@ def translate_batch(
         batch, project, test_paths, previous, target_dependencies)
     messages = build_translation_messages(context, build_files)
     return _request_files(
-        messages, project, batch["target_language"], batch["batch"], entries,
+        messages, project, batch["target_language"], entries,
         target_files, logs, "translation",
     )
 
@@ -135,7 +134,7 @@ def translate_repair(
     round_number: int,
 ) -> dict:
     """把编译或运行期契约诊断交回模型，只修正诊断指出的问题。"""
-    context, entries, target_files = _batch_context(
+    context, entries, _ = _batch_context(
         batch, project, test_paths, previous, target_dependencies)
     # 本批产物尚未发布，previous.files 不含它们；修正范围是候选工程里已写出的全部业务源码。
     produced = {
@@ -148,6 +147,6 @@ def translate_repair(
     context["target_files"] = produced
     messages = build_repair_messages(context, build_files, diagnostics)
     return _request_files(
-        messages, project, batch["target_language"], batch["batch"], entries,
+        messages, project, batch["target_language"], entries,
         produced, logs, f"translation_repair_{round_number:03d}",
     )

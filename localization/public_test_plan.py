@@ -13,7 +13,7 @@ SOFT_SPLIT_MIN_TOTAL_CASES = 6
 SOFT_SPLIT_MAX_BATCH_CASES = 3
 
 
-def ordered_batches(batches, *, require_contiguous):
+def ordered_batches(batches: dict, *, require_contiguous: bool) -> dict[int, list]:
     """统一批次键，完整计划要求编号从 1 连续递增。"""
     if not isinstance(batches, dict) or not batches:
         raise llm.FeedbackError('批次计划须为非空字典')

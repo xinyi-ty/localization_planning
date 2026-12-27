@@ -1,26 +1,10 @@
 """按选定行区间原位渲染公测源码，并补回或裁剪跨语言导入绑定。"""
 from collections import Counter
-import logging
 import re
 import symtable
 
 from .assembly_constraints import _expand_safe_declarations
 from .file_context import code_text
-
-
-logger = logging.getLogger(__name__)
-
-
-def _python_binding_local(entry: dict, binding: dict, lines: list[str]) -> str:
-    """修正上游对无别名 `import pkg.sub` 返回末段 `sub` 而非顶层包名 `pkg` 的差异。"""
-    first_line = lines[entry['startLine'] - 1].lstrip()
-    imported, local = binding['importedName'], binding['localName']
-    if (not first_line.startswith('from ')
-            and '.' in imported
-            and local == imported.split('.')[-1]
-            and f' as {local}' not in entry.get('source', '')):
-        return imported.split('.')[0]
-    return local
 
 
 def _render_python_import(entry: dict, lines: list[str], needed: list[dict]) -> str:
@@ -35,8 +19,7 @@ def _render_python_import(entry: dict, lines: list[str], needed: list[dict]) -> 
         return f"from {entry['moduleSpecifier']} import {', '.join(items)}{ending}"
     items = [
         b['importedName']
-        if _python_binding_local(entry, b, lines) == b['importedName'].split('.')[0]
-        and f" as {b['localName']}" not in entry.get('source', '')
+        if b['localName'] == b['importedName'].split('.')[0]
         else f"{b['importedName']} as {b['localName']}"
         for b in needed
     ]
@@ -57,9 +40,6 @@ def render_ranges(
         spans = selection.get(name, [])
         if not isinstance(spans, list) or (name in selection and not spans):
             raise ValueError(f'{name} 的保留范围须为非空列表')
-        if len(spans) == 2 and all(type(line) is int for line in spans):
-            logger.info('组装回复的单区间已转为区间列表：%s %s', name, spans)
-            spans = [spans]
         lines = originals[name].splitlines(keepends=True)
         fixed_for_file = fixed_lines.get(name, ())
         if len(fixed_for_file) == len(lines) and set(fixed_for_file) == set(range(1, len(lines) + 1)):
@@ -85,7 +65,7 @@ def render_ranges(
         file_imports = analysis.get('imports', {}).get(name, ())
         if analysis['language'] in {'Rust', 'Java', 'C#', 'C++'}:
             candidate = ''.join(chunks[n] for n in sorted(chunks))
-            for line_no in _required_import_lines(file_imports, originals[name], candidate, analysis['language']):
+            for line_no in _required_import_lines(file_imports, candidate, analysis['language']):
                 if line_no not in file_blocked:
                     chunks[line_no] = lines[line_no - 1]
         if analysis['language'] == 'Python':
@@ -94,17 +74,14 @@ def render_ranges(
     return files
 
 
-def _required_import_lines(file_imports: list[dict] | tuple[dict, ...], original: str, candidate: str, language: str) -> set[int]:
+def _required_import_lines(file_imports: list[dict] | tuple[dict, ...], candidate: str, language: str) -> set[int]:
     """从上游 getFileImports 结构化导入判断仍在使用的原文行。"""
     if language not in {'Rust', 'Java', 'C#', 'C++'}:
         return set()
-    source_lines = original.splitlines()
     bindings: dict[str, list[tuple[int, ...]]] = {}
     wildcards: set[int] = set()
     for entry in file_imports:
         first, last = entry['startLine'], entry['endLine']
-        if language == 'Rust' and first > 1 and source_lines[first - 2].lstrip().startswith('#['):
-            continue
         span = tuple(range(first, last + 1))
         # 上游未给出任何绑定时（C# 命名空间 using、C/C++ include）无法判断引用，保守整行保留。
         if not entry['bindings'] or any(binding['isWildcard'] for binding in entry['bindings']):
@@ -166,20 +143,20 @@ def _restore_python_imports(
         if any(binding['isWildcard'] for binding in entry['bindings']):
             ambiguous.update(references)
         else:
-            ambiguous.update(_python_binding_local(entry, b, lines) for b in entry['bindings'])
+            ambiguous.update(b['localName'] for b in entry['bindings'])
     references.difference_update(ambiguous)
 
     occurrences = Counter(
-        _python_binding_local(entry, b, lines)
+        b['localName']
         for entry, _, _ in imports
         for b in entry['bindings']
     )
     available = {name for name in references if occurrences[name] == 1 and not scope.lookup(name).is_assigned()}
     for entry, in_chunks, all_in_chunks in imports:
         span = range(entry['startLine'], entry['endLine'] + 1)
-        needed = [b for b in entry['bindings'] if _python_binding_local(entry, b, lines) in available]
+        needed = [b for b in entry['bindings'] if b['localName'] in available]
         if in_chunks:
-            if any(occurrences[_python_binding_local(entry, b, lines)] == 1 for b in entry['bindings']):
+            if any(occurrences[b['localName']] == 1 for b in entry['bindings']):
                 if len(needed) == len(entry['bindings']) and all_in_chunks:
                     continue
                 for n in span:

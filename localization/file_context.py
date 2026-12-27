@@ -1,6 +1,7 @@
 """共享原文件读取、编码和快照，保证各阶段使用同一份原文。"""
 from __future__ import annotations
 
+from collections.abc import Iterable
 import hashlib
 import io
 from pathlib import Path
@@ -19,7 +20,7 @@ class SourceText:
         self.text = raw.decode(self.encoding)
 
 
-def create_snapshot(root, roots):
+def create_snapshot(root: str | Path, roots: Iterable[str | Path]) -> dict:
     """源工程与公测共用的快照结构，roots使用相对root的目录路径。"""
     root = Path(root).resolve(strict=True)
     roots = [Path(p).resolve(strict=True) for p in roots]
@@ -30,12 +31,12 @@ def create_snapshot(root, roots):
                       for directory in roots for p in files_under(directory)}}
 
 
-def snapshot_roots(snapshot):
+def snapshot_roots(snapshot: dict) -> list[Path]:
     root = Path(snapshot['root']).resolve()
     return [(root / p).resolve() for p in snapshot.get('roots', ['.'])]
 
 
-def check_snapshot(snapshot, *, roots=None):
+def check_snapshot(snapshot: dict, *, roots: Iterable[Path] | None = None) -> None:
     """核对原文件清单和哈希，发现增删或改写时终止当前操作。"""
     root = Path(snapshot['root'])
     roots = roots or snapshot_roots(snapshot)
@@ -49,7 +50,7 @@ def check_snapshot(snapshot, *, roots=None):
             raise ValueError('SOURCE_CHANGED：输入文件变化：' + name)
 
 
-def prompt_files(analysis, paths):
+def prompt_files(analysis: dict, paths: Iterable[str]) -> list[dict]:
     """分批与组装共用的完整原文视图，位置基于原工程。"""
     names = list(dict.fromkeys(paths))
     if any(name not in analysis['files'] or 'source' not in analysis['files'][name] for name in names):
@@ -57,7 +58,7 @@ def prompt_files(analysis, paths):
     return [{'filePath': name, 'startLine': 1, 'source': analysis['files'][name]['source']} for name in names]
 
 
-def python_statements(text):
+def python_statements(text: str) -> list[list[tokenize.TokenInfo]]:
     """用词法逻辑行保留多行导入和装饰器的原始范围。"""
     result, current = [], []
     for token in tokenize.generate_tokens(io.StringIO(text).readline):

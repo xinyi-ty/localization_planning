@@ -1,7 +1,10 @@
 FROM ubuntu:24.04
 ENV DEBIAN_FRONTEND=noninteractive
 
-RUN sed -i 's/archive.ubuntu.com/mirrors.tuna.tsinghua.edu.cn/g; s/security.ubuntu.com/mirrors.tuna.tsinghua.edu.cn/g' /etc/apt/sources.list.d/ubuntu.sources
+ARG APT_MIRROR=""
+RUN if [ -n "$APT_MIRROR" ]; then \
+        sed -i "s|archive.ubuntu.com|${APT_MIRROR}|g; s|security.ubuntu.com|${APT_MIRROR}|g" /etc/apt/sources.list.d/ubuntu.sources; \
+    fi
 
 RUN apt-get -o Acquire::Retries=5 update && apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
     ca-certificates \
@@ -20,8 +23,9 @@ ENV LANG=C.UTF-8 \
     LC_ALL=C.UTF-8 \
     PYTHONDONTWRITEBYTECODE=1
 
+ARG PIP_INDEX_URL=""
 RUN python -m pip install --break-system-packages --no-cache-dir \
-    -i https://pypi.tuna.tsinghua.edu.cn/simple \
+    ${PIP_INDEX_URL:+-i "$PIP_INDEX_URL"} \
     "pytest==9.2.0" emoji
 
 RUN python --version && python -m pytest --version

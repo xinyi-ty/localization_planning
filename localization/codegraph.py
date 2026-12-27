@@ -4,10 +4,14 @@ from urllib import request, error
 from contextvars import ContextVar
 from functools import wraps
 from copy import deepcopy
+from collections.abc import Callable
 from pathlib import Path, PurePosixPath
+from typing import ParamSpec, TypeVar
 
 
 SymbolIdentity = tuple[str, str, int]
+_P = ParamSpec('_P')
+_R = TypeVar('_R')
 IndexIdentity = tuple[str, str, int, str]
 
 
@@ -47,7 +51,7 @@ def index_identity(value: dict) -> IndexIdentity:
     return key['filePath'], key['name'], key['startLine'], key.get('symbolId', '')
 
 
-def rebase_key(value, from_root, to_root):
+def rebase_key(value: dict, from_root: str | Path, to_root: str | Path) -> dict:
     """在工程与公测目录之间转换公开定位键，索引标识留在原索引。"""
     key = symbol_key(value)
     origin, target = Path(from_root).resolve(strict=True), Path(to_root).resolve(strict=True)
@@ -58,10 +62,10 @@ def rebase_key(value, from_root, to_root):
 
 _request_cache = ContextVar('localization_graph_cache', default=None)
 
-def request_scope(function):
+def request_scope(function: Callable[_P, _R]) -> Callable[_P, _R]:
     """只复用一次公开接口调用内的图查询，结束即清空，不跨请求复用旧源码。"""
     @wraps(function)
-    def wrapped(*args, **kwargs):
+    def wrapped(*args: _P.args, **kwargs: _P.kwargs) -> _R:
         token = _request_cache.set({})
         try:
             return function(*args, **kwargs)
@@ -154,16 +158,7 @@ class CodeGraph:
         return nodes
 
     def callees(self, root, node):
-        result = self.call("getCallees", root, key=index_key(node))
-        edges = [edge for edge in result['edges']
-                 if (edge.get('metadata') or {}).get('synthesizedBy') != 'interface-impl']
-        if len(edges) != len(result['edges']):
-            # 接口声明到全部实现的分派边不能说明某个实现实际被调用。
-            direct = {edge['target'] for edge in edges if edge['kind'] == 'calls'}
-            result = {**result, 'edges': edges,
-                      'functions': [key for key in result['functions']
-                                    if self.content(root, node=key)['node']['id'] in direct]}
-        return result
+        return self.call("getCallees", root, key=index_key(node))
 
     def type_context(self, root, node):
         return self.call("getTypeContext", root, key=index_key(node))

@@ -1,10 +1,10 @@
-"""LLM 两阶段候选核验、逐候选复核与确定性保底策略。"""
+"""LLM 两阶段候选核验与逐候选复核。"""
 from collections.abc import Callable
 import logging
 import re
 
 from . import llm
-from .codegraph import index_identity, index_key, symbol_key
+from .codegraph import IndexIdentity, index_identity, index_key, symbol_key
 from .mapping_retrieval import _canonical_symbol
 from .prompts import (
     MAPPING_RECONFIRM_PROMPT, MAPPING_REVIEW_PROMPT, SOURCE_TEST_RECONFIRM_PROMPT, SOURCE_TEST_REVIEW_PROMPT,
@@ -59,7 +59,15 @@ def _review_with_reconfirm(
     return selected
 
 
-def verify_candidates(case, context, candidates, records, source_language, target_language, evidence):
+def verify_candidates(
+    case: dict,
+    context: str,
+    candidates: list[dict],
+    records: dict[IndexIdentity, dict],
+    source_language: str,
+    target_language: str,
+    evidence: list[dict],
+) -> list[dict]:
     """使用已有函数原文核验候选，仅将有效编号转换回三元key。"""
     payload = {'source_language': source_language, 'target_language': target_language,
                'case': case, 'test_context': context, 'call_evidence': evidence,
@@ -87,7 +95,15 @@ def verify_candidates(case, context, candidates, records, source_language, targe
     return result
 
 
-def verify_source_tests(case, context, shortlist, results, records, source_language, target_language):
+def verify_source_tests(
+    case: dict,
+    context: str,
+    shortlist: list[dict],
+    results: list[tuple[list[dict], list[dict]]],
+    records: dict[IndexIdentity, dict],
+    source_language: str,
+    target_language: str,
+) -> list[dict]:
     """核验召回的原语言测试；首次为空时逐条复核，仍为空则返回空列表。"""
     payload = {'source_language': source_language, 'target_language': target_language,
                'case': case, 'test_context': context, 'source_tests': [
@@ -142,7 +158,7 @@ def parse_reconfirm_decisions(response: dict, count: int) -> list[int]:
 def _reconfirm_candidates(
     prompt: str, payload: dict, count: int, stage: str, case,
 ) -> list[int]:
-    """首次核验为空时的统一逐候选复核，回复无效或仍为空时放弃该阶段。"""
+    """首次核验为空时的统一逐候选复核。"""
     messages = build_messages(prompt, payload)
     try:
         selected, response = llm.request_with_feedback(
@@ -152,9 +168,7 @@ def _reconfirm_candidates(
         exc.add_note(f'{stage}调用失败 case={case}')
         raise
     except ValueError as exc:
-        # 二次核验自身回复无效时不再上抛，避免把可继续的映射流程整体中断。
-        logger.warning('%s回复无效，放弃本次复核 case=%s：%s', stage, case, exc)
-        return []
+        raise ValueError(f'{stage}回复无效 case={case}：{exc}') from exc
     logger.info('%s完成 case=%s selected=%s usage=%s', stage, case, selected, response.get('usage'))
     if not selected:
         logger.warning('%s仍未确认候选 case=%s', stage, case)

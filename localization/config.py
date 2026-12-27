@@ -15,19 +15,19 @@ PAIRS = {"C#_to_Java", "C++_to_Python", "Java_to_C#", "Java_to_Python",
 SKIP = {".git", ".codegraph", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", ".ruff_cache", "target", "bin", "obj"}
 
 
-def load_config(path=None):
+def load_config(path: str | Path | None = None) -> dict:
     """默认读取项目根目录的配置，调用方也可显式指定文件路径。"""
     config_path = Path(__file__).resolve().parents[1] / "default.yaml" if path is None else Path(path)
     return yaml.safe_load(config_path.read_text(encoding="utf-8-sig"))
 
 
-def language(value):
+def language(value: str) -> str:
     if not isinstance(value, str) or value.lower() not in ALIASES:
         raise ValueError("未知语言：" + str(value))
     return ALIASES[value.lower()]
 
 
-def pair_name(value):
+def pair_name(value: str) -> str:
     if not isinstance(value, str) or value.lower().count("_to_") != 1:
         raise ValueError("翻译对格式应为Java_to_Python等")
     source, target = value.lower().split("_to_")
@@ -38,7 +38,7 @@ def pair_name(value):
 
 
 
-def repository(root, pair, name):
+def repository(root: Path, pair: str, name: str) -> Path:
     if not isinstance(name, str) or not name.strip() or name in {".", ".."} or any(c in name for c in "/\\:\0"):
         raise ValueError("仓库名必须是单个目录名")
     base = (root / pair).resolve()
@@ -125,7 +125,7 @@ def load_harbor_task(root: Path, pair: str, name: str) -> HarborTask:
         target_dir=target_dir,
     )
 
-def public_directories(target):
+def public_directories(target: str | Path) -> list[Path]:
     """保留Java包目录和Rust tests/public_tests，不进入其他测试文件。"""
     roots = []
     for current, dirs, _ in os.walk(target, followlinks=False):
@@ -139,7 +139,7 @@ def public_directories(target):
     return roots
 
 
-def files_under(root):
+def files_under(root: Path) -> list[Path]:
     paths = []
     for current, dirs, names in os.walk(root, followlinks=False):
         here = Path(current)

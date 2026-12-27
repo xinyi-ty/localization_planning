@@ -101,8 +101,6 @@ def _apply_single_edit(name: str, content: str, search: str, replace: str) -> st
     """对单文件应用一次 search/replace：精确匹配优先，未命中时尝试唯一行尾空白宽容匹配。"""
     if not isinstance(search, str) or not search or not isinstance(replace, str):
         raise ReplyFormatError(f"文件 {name!r} 的 edit 须提供非空 search 与字符串 replace")
-    if search == replace:
-        raise ReplyFormatError(f"文件 {name!r} 的 edit 中 replace 与 search 完全相同，未做任何有效修改")
     count = content.count(search)
     if count == 1:
         return content.replace(search, replace, 1)

@@ -2,7 +2,6 @@
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
-import logging
 from pathlib import Path
 import re
 from typing import TYPE_CHECKING
@@ -11,8 +10,6 @@ from .config import SDK_LANGUAGES, files_under
 from .codegraph import CodeGraph, IndexIdentity, index_identity, index_key, symbol_identity
 from .file_context import create_snapshot, check_snapshot, code_text
 from .source_dependencies import collect_file_dependencies, collect_python_dependencies
-
-logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from .api import Localization
@@ -80,10 +77,10 @@ def extract_source(service: "Localization", project: dict, functions: list[dict]
         for row in inventory['functions']
     })
     project_files = [p.relative_to(root).as_posix() for p in files_under(root)]
-    entries, direct_entry_ranges = _resolve_entries(functions, nodes, lookup)
+    entries = _resolve_entries(functions, nodes, lookup)
     pending, visited = deque((selector, True) for selector in entries), set()
     result = {'entry_units': [], 'dependencies': {'project': [], 'external': []}}
-    entry_ranges, dependency_ranges = dict(direct_entry_ranges), {}
+    entry_ranges, dependency_ranges = {}, {}
     # 队列中的每项都是已确认的源码单元。文件查询只提供候选，不直接扩大交付范围。
     while pending:
         selector, entry = pending.popleft()
@@ -98,10 +95,9 @@ def extract_source(service: "Localization", project: dict, functions: list[dict]
             key = (span['filePath'], span['startLine'], span['endLine'])
             destination[key] = span
         identifiers = referenced_names(unit['source'], language)
-        candidates, reference_ranges = _collect_unit_dependencies(
+        candidates = _collect_unit_dependencies(
             lookup, selector, unit, spans, nodes, identifiers,
         )
-        dependency_ranges.update(reference_ranges)
 
         if language == 'Python':
             file_candidates, file_ranges, external = collect_python_dependencies(
@@ -132,58 +128,6 @@ def extract_source(service: "Localization", project: dict, functions: list[dict]
     return result
 
 
-CONTENT_KINDS = {'function', 'method', 'constructor', 'class', 'struct', 'interface', 'variable', 'constant', 'type_alias'}
-FILE_RANGE_KINDS = {'enum', 'union', 'trait'}
-CONTAINER_DELEGATE_KINDS = {'enum_member', 'field', 'property'}
-
-
-def resolve_file_symbol(
-    target: dict,
-    get_symbols: Callable[[str], list[dict]],
-    *,
-    seen: set[IndexIdentity] | None = None,
-) -> dict | None:
-    """在文件符号表中匹配目标符号，并对成员类节点带防环地递归委托给所属容器。"""
-    seen = seen if seen is not None else set()
-    identity = index_identity(target)
-    if identity in seen:
-        return None
-    seen.add(identity)
-    symbols = get_symbols(target['filePath'])
-    entry = next((row for row in symbols if index_identity(row['key']) == identity), None)
-    if entry is None:
-        entry = next((row for row in symbols if symbol_identity(row['key']) == symbol_identity(target)), None)
-    if entry is None:
-        return None
-    if entry['kind'] in CONTAINER_DELEGATE_KINDS and entry.get('container'):
-        return resolve_file_symbol(entry['container'], get_symbols, seen=seen)
-    return entry
-
-
-def _resolve_reference_target(
-    lookup: _SourceLookup,
-    target: dict,
-    candidates: dict[IndexIdentity, dict],
-    extra_ranges: dict[tuple[str, int, int], dict],
-) -> None:
-    """按 getFileSymbols 类型分流函数级引用目标，避免对 enum/field 调用 getContent。"""
-    entry = resolve_file_symbol(target, lambda path: lookup.file_symbols(path)['symbols'])
-    if entry is None:
-        logger.warning('getFileSymbols 未找到引用符号：%s', target)
-        return
-    kind = entry['kind']
-    if kind in CONTENT_KINDS:
-        candidates[index_identity(entry['key'])] = entry['key']
-    elif kind in FILE_RANGE_KINDS:
-        file = entry['key']['filePath']
-        extra_ranges[(file, entry['startLine'], entry['endLine'])] = {
-            'filePath': file,
-            'name': entry.get('qualifiedName', entry['key']['name']),
-            'startLine': entry['startLine'],
-            'endLine': entry['endLine'],
-        }
-
-
 def _collect_unit_dependencies(
     lookup: _SourceLookup,
     selector: dict,
@@ -191,37 +135,35 @@ def _collect_unit_dependencies(
     spans: list[dict],
     nodes: list[dict],
     identifiers: set[str],
-) -> tuple[dict[IndexIdentity, dict], dict[tuple[str, int, int], dict]]:
+) -> dict[IndexIdentity, dict]:
     """整理成员调用、非函数引用和类型关系。"""
-    candidates, reference_ranges = {}, {}
+    candidates = {}
     members = [node for node in nodes if any(
         node['filePath'] == span['filePath'] and span['startLine'] <= node['startLine'] <= span['endLine']
         for span in spans)]
     for member in members:
         response = lookup.graph.callees(lookup.root, member)
-        for field in ('functions', 'decorators', 'instantiates'):
-            for target in response[field]:
+        for relation_key in ('functions', 'decorators', 'instantiates', 'references'):
+            for target in response[relation_key]:
                 candidates[index_identity(target)] = target
-        for target in response['references']:
-            _resolve_reference_target(lookup, target, candidates, reference_ranges)
     if unit['node']['kind'] in {'class', 'struct', 'interface'}:
         context = lookup.graph.type_context(lookup.root, selector)
-        for field in ('bases', 'initializers', 'bindings'):
-            for relation in context[field]:
+        for relation_key in ('bases', 'initializers', 'bindings'):
+            for relation in context[relation_key]:
                 target = relation['key']
                 candidates[index_identity(target)] = target
         dependencies = lookup.graph.call('getDependencies', lookup.root, level='class', input=index_key(selector))
         for target in dependencies['dependencies']:
             if target['name'] in identifiers:
                 candidates[index_identity(target)] = target
-    return candidates, reference_ranges
+    return candidates
 
 
 def _resolve_entries(
     functions: list[dict], nodes: list[dict], lookup: _SourceLookup,
-) -> tuple[list[dict], dict[tuple[str, int, int], dict]]:
+) -> list[dict]:
     """公开输入用三元键定位函数或非函数业务符号，索引查询沿用上游完整定位键。"""
-    entries, direct_ranges = [], {}
+    entries = []
     for function in functions:
         candidates = [node for node in nodes if symbol_identity(function) == symbol_identity(node)]
         if len(candidates) > 1:
@@ -235,23 +177,8 @@ def _resolve_entries(
             raise ValueError('未找到入口函数：' + repr(function))
         if len(matched) > 1:
             raise ValueError('入口符号三元定位键存在歧义：' + repr(function))
-        entry = matched[0]
-        kind = entry['kind']
-        if kind in CONTENT_KINDS:
-            entries.append(entry['key'])
-        elif kind in FILE_RANGE_KINDS:
-            file = entry['key']['filePath']
-            direct_ranges[(file, entry['startLine'], entry['endLine'])] = {
-                'filePath': file,
-                'name': entry.get('qualifiedName', entry['key']['name']),
-                'startLine': entry['startLine'],
-                'endLine': entry['endLine'],
-            }
-        elif kind in CONTAINER_DELEGATE_KINDS and entry.get('container'):
-            entries.append(entry['container'])
-        else:
-            raise ValueError('不支持的入口符号类型：' + repr(function))
-    return entries, direct_ranges
+        entries.append(matched[0]['key'])
+    return entries
 
 
 def referenced_names(source: str, language: str) -> set[str]:
