@@ -1,4 +1,4 @@
-"""文件职责收敛后的共享依赖检查。"""
+"""Shared dependency checks after module responsibility cleanup."""
 from localization import api, assembly, assembly_constraints, source_extract, public_test_analysis, public_test_plan
 from localization import file_context
 

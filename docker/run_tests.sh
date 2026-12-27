@@ -3,7 +3,7 @@ set -euo pipefail
 
 language=$1
 shift
-# probe 只执行编译或收集阶段，用于在跑测试前拿到编译诊断。
+# probe runs only the compile or test-collection phase to surface build diagnostics before execution.
 mode="${1:-full}"
 if [[ "$mode" == "probe" ]]; then
     shift
@@ -15,48 +15,48 @@ run() {
     printf '\n[%s] %s\n' "$phase" "$*"
     "$@" || {
         status=$?
-        printf '[%s] 命令失败，退出码 %s\n' "$phase" "$status" >&2
+        printf '[%s] command failed with exit code %s\n' "$phase" "$status" >&2
         exit "$status"
     }
 }
 
-# 工程作为只读输入，构建产物与缓存随容器退出清理。
-run "准备测试工程" cp -a /target_project/. /workspace/
+# Project mount is read-only; build outputs and caches are discarded when the container exits.
+run "prepare_workspace" cp -a /target_project/. /workspace/
 case "$language" in
     Python)
-        run "公测收集" python -B -m pytest --collect-only "$@"
+        run "collect_tests" python -B -m pytest --collect-only "$@"
         [[ "$mode" == "probe" ]] && exit 0
-        run "公测执行" python -B -m pytest -o junit_family=xunit1 --junitxml=.public-results.xml "$@"
-        run "保存公测报告" cp .public-results.xml /test_logs/
+        run "run_tests" python -B -m pytest -o junit_family=xunit1 --junitxml=.public-results.xml "$@"
+        run "save_report" cp .public-results.xml /test_logs/
         ;;
     Java)
-        run "编译" mvn -B -o -ntp test-compile
+        run "compile" mvn -B -o -ntp test-compile
         [[ "$mode" == "probe" ]] && exit 0
-        run "公测执行" mvn -B -o -ntp surefire:test
-        run "保存公测报告" cp --parents target/surefire-reports/TEST-*.xml /test_logs/
+        run "run_tests" mvn -B -o -ntp surefire:test
+        run "save_report" cp --parents target/surefire-reports/TEST-*.xml /test_logs/
         ;;
     'C#')
-        run "编译" dotnet build TargetTests.csproj --source /root/.nuget/packages
+        run "compile" dotnet build TargetTests.csproj --source /root/.nuget/packages
         [[ "$mode" == "probe" ]] && exit 0
-        run "公测执行" dotnet test TargetTests.csproj --no-build \
+        run "run_tests" dotnet test TargetTests.csproj --no-build \
             --logger 'trx;LogFileName=results.trx' --results-directory .public-results
-        run "保存公测报告" cp --parents .public-results/results.trx /test_logs/
+        run "save_report" cp --parents .public-results/results.trx /test_logs/
         ;;
     'C++')
-        run "构建配置" cmake -S . -B build -G Ninja
-        run "编译" cmake --build build --parallel 2
+        run "configure" cmake -S . -B build -G Ninja
+        run "compile" cmake --build build --parallel 2
         [[ "$mode" == "probe" ]] && exit 0
-        run "公测执行" ctest --test-dir build --output-on-failure
-        run "保存公测报告" cp --parents build/results.xml /test_logs/
+        run "run_tests" ctest --test-dir build --output-on-failure
+        run "save_report" cp --parents build/results.xml /test_logs/
         ;;
     Rust)
-        run "编译" cargo test --offline --test public_batch --no-run
+        run "compile" cargo test --offline --test public_batch --no-run
         [[ "$mode" == "probe" ]] && exit 0
-        run "公测清单" bash -c 'cargo test --offline --test public_batch -- --list --format=terse > /test_logs/.public-list.txt'
-        run "公测执行" cargo test --offline --test public_batch -- --test-threads=1
+        run "list_tests" bash -c 'cargo test --offline --test public_batch -- --list --format=terse > /test_logs/.public-list.txt'
+        run "run_tests" cargo test --offline --test public_batch -- --test-threads=1
         ;;
     *)
-        printf '不支持的目标语言：%s\n' "$language" >&2
+        printf 'unsupported target language: %s\n' "$language" >&2
         exit 2
         ;;
 esac

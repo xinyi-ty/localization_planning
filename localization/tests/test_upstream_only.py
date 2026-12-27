@@ -1,4 +1,4 @@
-"""上游接口链路及静态/LLM回退的合成功能检查。"""
+"""Synthetic checks for upstream-only graph queries and static/LLM fallbacks."""
 import ast
 import builtins
 from pathlib import Path
@@ -70,9 +70,9 @@ def prohibit_local_parsers(monkeypatch):
     original = builtins.__import__
     def checked(name, *args, **kwargs):
         if name == 'ast' or name.startswith('tree_sitter'):
-            raise AssertionError('定位模块禁止本地语法解析：' + name)
+            raise AssertionError('Local syntax parsing is forbidden in localization modules: ' + name)
         return original(name, *args, **kwargs)
-    # 限制定位模块主动导入，pytest本身可继续使用其断言重写机制。
+    # Block direct imports inside localization modules while leaving pytest assertion rewriting intact.
     def scoped(name, globals=None, *args, **kwargs):
         if globals and globals.get('__name__', '').startswith('localization'):
             return checked(name, globals, *args, **kwargs)
@@ -87,7 +87,7 @@ def test_source_dependencies_and_missing_entry(tmp_path):
     result = service.extract_source('sample', [source_key(service, 'run', 'service.py')])
     assert result['entry_units'][0]['filePath'] == 'service.py'
     assert any(row['filePath'] == 'dependency.py' for row in result['dependencies']['project'])
-    with pytest.raises(ValueError, match='未找到入口函数'):
+    with pytest.raises(ValueError, match='Entry function not found'):
         service.extract_source('sample', [{'name': 'missing', 'filePath': 'service.py', 'startLine': 1}])
 
 
@@ -323,7 +323,7 @@ def test_source_ranges_exclude_unrelated_definitions_in_same_file(tmp_path):
     assert [(r['startLine'], r['endLine']) for r in result['dependencies']['project']] == [(1, 2)]
 
 
-@pytest.mark.xfail(strict=True, reason='等待上游 codegraph_api 修复问题 7：getCallees 支持过滤 synthesizedBy=interface-impl 合成边')
+@pytest.mark.xfail(strict=True, reason='Blocked on upstream codegraph_api issue 7: getCallees should filter synthesizedBy=interface-impl edges')
 def test_source_file_dependency_candidates_require_references(tmp_path):
     service, _ = locator(tmp_path, source='Java', target='Python', sources={
         'Store.java': 'interface Store {\n int get();\n}\n',
@@ -375,7 +375,7 @@ def test_source_extract_follows_python_variable_reference_and_file_symbols(tmp_p
                for sym in py_svc.graph.file_symbols(py_root, 'app.py')['symbols'])
 
 
-@pytest.mark.xfail(strict=True, reason='等待上游 codegraph_api 修复问题 3：node-cache 与 getContent 支持 enum/enum_member 等非函数符号')
+@pytest.mark.xfail(strict=True, reason='Blocked on upstream codegraph_api issue 3: node-cache and getContent should support enum/enum_member symbols')
 def test_source_extract_follows_cpp_enum_member_reference(tmp_path, monkeypatch):
     cpp_svc, cpp_repo = locator(tmp_path / 'cpp', source='C++', target='Python', sources={
         'types.hpp': 'enum Mode { Fast = 1, Slow = 2 };\n',
@@ -398,7 +398,7 @@ def test_source_extract_follows_cpp_enum_member_reference(tmp_path, monkeypatch)
     assert any(r['filePath'] == 'types.hpp' and r['startLine'] == 1 for r in cpp_result['dependencies']['project'])
 
 
-@pytest.mark.xfail(strict=True, reason='等待上游 codegraph_api 修复问题 3：node-cache 与 getContent 支持 enum/union/trait 等非函数符号')
+@pytest.mark.xfail(strict=True, reason='Blocked on upstream codegraph_api issue 3: node-cache and getContent should support enum/union/trait symbols')
 def test_extract_source_accepts_non_function_enum_and_type_alias_entries(tmp_path):
     service, _ = locator(tmp_path, source='C++', target='Python', sources={
         'defs.hpp': 'enum Color { RED, BLUE };\nusing IntVal = int;\n',

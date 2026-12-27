@@ -1,4 +1,4 @@
-"""原语言测试发现与沿调用链追踪源业务候选。"""
+"""Source-test discovery and call-graph traversal to source business candidates."""
 from pathlib import Path, PurePosixPath
 
 from .codegraph import CodeGraph, IndexIdentity, index_identity, index_key, symbol_key
@@ -16,7 +16,7 @@ def _type_constructors(
     type_key: dict, graph: CodeGraph, root: Path, language: str,
     records: dict[IndexIdentity, dict], test_files: set[str],
 ) -> tuple[list[dict], list[dict]]:
-    """从实例化类型解析项目内构造器（含无显式定义时的基类构造器）。"""
+    """Resolve in-project constructors for an instantiated type (including inherited base constructors)."""
     path = PurePosixPath(type_key['filePath'])
     if path.as_posix() in test_files or is_test_file(path):
         return [], []
@@ -56,7 +56,7 @@ def is_test_file(file: Path | PurePosixPath) -> bool:
 
 
 def source_tests(inventory: dict) -> list[dict]:
-    """从上游索引识别原语言测试。"""
+    """Select source-language test nodes from the indexed inventory."""
     return [record for record in inventory['functions'] if is_test(record['node'])]
 
 
@@ -64,7 +64,7 @@ def _symbol_record(
     target: dict, graph: CodeGraph, root: Path,
     records: dict[IndexIdentity, dict], test_files: set[str],
 ) -> dict | None:
-    """为非函数引用或无显式构造器的类型通过上游 getContent 补齐可核验记录。"""
+    """Fetch content for non-function references or constructorless types via getContent."""
     path = PurePosixPath(target['filePath'])
     if path.as_posix() in test_files or is_test_file(path):
         return None
@@ -82,7 +82,7 @@ def source_business_calls(
     test: dict, graph: CodeGraph, root: Path, language: str,
     records: dict[IndexIdentity, dict], test_files: set[str],
 ) -> tuple[list[dict], list[dict]]:
-    """沿原测试及其辅助函数查找业务入口（含函数、构造器及非函数引用符号）。"""
+    """Follow calls from a source test and its helpers to source business entries."""
     pending, seen, functions, evidence = [test], set(), [], []
     while pending:
         record = pending.pop()

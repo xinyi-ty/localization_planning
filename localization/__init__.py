@@ -1,4 +1,4 @@
-"""定位规划模块的公开入口。"""
+"""Public entry point for the localization and planning package."""
 from .api import Localization
 
 __all__ = ["Localization"]

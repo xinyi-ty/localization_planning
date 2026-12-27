@@ -36,11 +36,11 @@ RUN if [ -n "$CRATES_SPARSE_INDEX" ]; then \
         printf '[net]\ngit-fetch-with-cli = true\n' > /root/.cargo/config.toml; \
     fi
 
-# 1) 预缓存常见公共依赖（含 regex / serde / tempfile 等通用版本）
+# 1) Pre-cache common crates (regex, serde, tempfile, etc.)
 RUN mkdir -p /tmp/warmup/src && echo "pub fn warmup() {}" > /tmp/warmup/src/lib.rs && printf '[package]\nname = "warmup"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\nquick-xml = "0.37"\nzip = { version = "0.6", default-features = false, features = ["deflate"] }\nbase64 = "0.22"\nchrono = "0.4"\nflate2 = "1"\nhex = "0.4"\nserde = { version = "1", features = ["derive"] }\nserde_json = "1"\nserial_test = "3"\nsha1 = "0.10"\nroxmltree = "0.20"\nroxmltree18 = { package = "roxmltree", version = "0.18" }\nunidecode = "0.3"\ntempfile = "3"\nregex = "1"\nhmac = "0.12"\ndata-encoding = "2"\nlazy_static = "1.4"\nrand = "0.8"\nthiserror = "1.0"\nunicode-normalization = "0.1"\nxml-rs = "0.8"\nxmltree = "0.10"\n' > /tmp/warmup/Cargo.toml \
     && cd /tmp/warmup && cargo fetch && rm -rf /tmp/warmup
 
-# 2) 按数据集实际 Cargo.lock 精确预缓存全部锁定版本（含 yanked 的 serde 1.0.229 等）
+# 2) Pre-cache exact locked crate versions from dataset Cargo.lock files (including yanked versions such as serde 1.0.229)
 COPY warmup_locks/ /tmp/warmup_locks/
 RUN for d in /tmp/warmup_locks/*; do \
         [ -d "$d" ] || continue; \

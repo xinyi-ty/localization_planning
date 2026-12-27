@@ -1,4 +1,4 @@
-"""全批次翻译结束后调用 Harbor Verifier（离线容器执行 tests/test.sh）进行私有测试验收。"""
+"""Run the offline Harbor verifier (tests/test.sh) after all batches pass public tests."""
 
 import json
 from pathlib import Path
@@ -18,7 +18,7 @@ def _stage_business_overlay(
     language: str,
     business_files: set[str] | None,
 ) -> list[str]:
-    """仅收集业务源码文件到只读覆盖层，避免批次构建文件或公测目录污染 Harbor 基线。"""
+    """Copy only business source files into the read-only overlay so build/test files stay untouched."""
     skip_dirs = READONLY_DIRS | {".git", ".codegraph"}
     layout = SOURCE_LAYOUTS[language]
     staged: list[str] = []
@@ -51,10 +51,10 @@ def run_harbor_verifier(
     business_files: set[str] | None = None,
     timeout_seconds: int = 300,
 ) -> dict:
-    """在离线 Harbor 基础镜像中复现基线提交、覆盖译文并执行 tests/test.sh（不回喂 LLM）。"""
+    """Reconstruct baseline commit, overlay translated code, and execute tests/test.sh offline."""
     test_script = task.root / "tests" / "test.sh"
     if not test_script.is_file():
-        raise ValueError(f"Harbor 任务缺少评测脚本：{test_script}")
+        raise ValueError(f"Harbor task is missing evaluation script: {test_script}")
 
     eval_logs = logs_dir / "harbor_verifier"
     (eval_logs / "verifier").mkdir(parents=True, exist_ok=True)
@@ -103,11 +103,11 @@ def run_harbor_verifier(
                     timeout=timeout_seconds, check=False,
                 )
             except (OSError, subprocess.TimeoutExpired) as exc:
-                raise RuntimeError(f"Harbor Verifier 容器执行失败，详见 {runner_log}") from exc
+                raise RuntimeError(f"Harbor verifier container failed; see {runner_log}") from exc
 
     reward_txt = eval_logs / "verifier" / "reward.txt"
     if not reward_txt.is_file():
-        raise RuntimeError(f"Harbor Verifier 未生成 reward.txt，详见 {runner_log}")
+        raise RuntimeError(f"Harbor verifier did not produce reward.txt; see {runner_log}")
     reward = float(reward_txt.read_text(encoding="utf-8").strip())
 
     reward_json = eval_logs / "verifier" / "reward.json"

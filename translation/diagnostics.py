@@ -1,10 +1,10 @@
-"""从编译、收集或运行期测试日志中抽取可供模型修正的诊断。"""
+"""Extract deduplicated compiler, collection, and runtime diagnostics with source context."""
 
 from pathlib import Path
 import re
 
 
-# 各语言编译器的错误行形态，保留文件路径、行号与错误码。
+# Compiler diagnostic line patterns preserving file paths, line numbers, and error codes.
 DIAGNOSTIC_PATTERNS = {
     "Python": (
         re.compile(r"^E\s+\S.*$"),
@@ -29,7 +29,7 @@ DIAGNOSTIC_PATTERNS = {
     ),
 }
 
-# 运行期测试失败额外摘要模式（在 DIAGNOSTIC_PATTERNS 基础上按需叠加）。
+# Additional runtime test-failure summary patterns layered onto DIAGNOSTIC_PATTERNS.
 TEST_FAILURE_PATTERNS = {
     "Python": (
         re.compile(r"^FAILED\s+.*$"),
@@ -53,9 +53,9 @@ TEST_FAILURE_PATTERNS = {
     ),
 }
 
-# 构建工具自身的失败汇总行不含契约信息，抽取时丢弃。
+# Build-tool wrapper summaries carry no contract information and are dropped.
 NOISE = re.compile(
-    r"命令失败|退出码|BUILD FAILURE|ERROR\] Failed to execute goal|"
+    r"command failed|exit code|BUILD FAILURE|ERROR\] Failed to execute goal|"
     r"ERROR\] To see the full stack trace|ERROR\] Re-run Maven|"
     r"ERROR\] For more information|ERROR\] -> \[Help|ERROR\] \[Help \d+\]|"
     r"could not compile|gmake(?:\[\d+\])?: \*\*\*|make(?:\[\d+\])?: \*\*\*|"
@@ -63,17 +63,17 @@ NOISE = re.compile(
     r"^\[ERROR\] COMPILATION ERROR\s*:?\s*$",
 )
 
-# 诊断需要保留上下文行（Rust 的 --> 与 | 行），但不重复同一位置。
+# Keep context lines (e.g., Rust --> / | lines) while capping total diagnostic volume.
 MAX_DIAGNOSTICS = 40
 MAX_DIAGNOSTIC_CHARS = 400
 TAIL_FALLBACK_LINES = 20
 MAX_CONTEXT_SNIPPETS = 10
 CONTEXT_RADIUS = 2
 
-# Rust 错误段内的位置行与源码行，跟着所属 error 一起保留。
+# Rust compiler span lines associated with the enclosing error header.
 RUST_CONTEXT = re.compile(r"^\s*(?:-->|\||=|\d+\s*\|)")
 
-# 编译/运行期诊断中常见的文件行号位置形态（供附带报错行上下文使用）。
+# Common file:line patterns used to attach source context snippets.
 _SRC_EXT = r"(?:java|cs|cpp|cc|cxx|c|h|hpp|hh|hxx|py|rs)"
 _LOCATION_PATTERNS = (
     re.compile(rf"(?P<path>(?:/workspace/|/target_project/)?[^\s:()\"']+\.{_SRC_EXT}):\[(?P<line>\d+)(?:,\d+)?\]"),
@@ -85,7 +85,7 @@ _LOCATION_PATTERNS = (
 
 
 def _normalize(line: str) -> str:
-    """去掉行号与数字，让同一错误的不同实例折叠成一条。"""
+    """Collapse numeric positions so repeated instances of the same error deduplicate."""
     return re.sub(r"\d+", "N", line.strip())
 
 
@@ -97,7 +97,7 @@ def _collect_matching_lines(
     rust_blocks: bool,
     extra_patterns: tuple[re.Pattern[str], ...] = (),
 ) -> list[str]:
-    """按给定正则单次扫描并抽取去重诊断行。"""
+    """Scan log text once and collect deduplicated diagnostic lines."""
     collected: list[str] = []
     seen: set[str] = set()
     in_rust_error = False
@@ -140,7 +140,7 @@ def _collect_matching_lines(
 
 
 def _resolve_diagnostic_file(raw_path: str, project_root: Path) -> tuple[str, Path] | None:
-    """将诊断中的容器/相对路径安全映射回候选工程内真实文件。"""
+    """Safely map a container or relative path from diagnostics back to a file in project_root."""
     cleaned = raw_path
     for prefix in ("/workspace/", "/target_project/"):
         if cleaned.startswith(prefix):
@@ -155,7 +155,7 @@ def _resolve_diagnostic_file(raw_path: str, project_root: Path) -> tuple[str, Pa
 
 
 def _attach_source_context(language: str, diagnostics: list[str], project: Path | None) -> list[str]:
-    """为带文件行号的诊断附带 line±2 源码上下文（Rust 仅对运行期 panicked at 行附带，编译期自带）。"""
+    """Attach line+-2 source snippets (Rust attaches context only for runtime panicked at lines)."""
     if project is None or not diagnostics:
         return diagnostics
     project_root = project.resolve()
@@ -196,12 +196,12 @@ def _attach_source_context(language: str, diagnostics: list[str], project: Path 
 
 
 def extract_diagnostics(language: str, log: Path, *, project: Path | None = None) -> list[str]:
-    """抽取去重后的诊断行（可选附带源码上下文），供修正请求使用；无诊断时返回空列表。"""
+    """Extract deduplicated compiler diagnostics (with optional source context) for repair."""
     patterns = DIAGNOSTIC_PATTERNS.get(language)
     if not patterns:
-        raise ValueError(f"不支持的诊断语言：{language}")
+        raise ValueError(f"Unsupported diagnostic language: {language}")
     if not log.is_file():
-        raise ValueError(f"编译日志缺失：{log}")
+        raise ValueError(f"Compilation log is missing: {log}")
 
     text = log.read_text(encoding="utf-8", errors="replace")
     collected = _collect_matching_lines(language, text, patterns, rust_blocks=True)
@@ -209,7 +209,7 @@ def extract_diagnostics(language: str, log: Path, *, project: Path | None = None
 
 
 def test_failure_diagnostics(language: str, log: Path, *, project: Path | None = None) -> list[str]:
-    """从五种语言的累计公测失败日志中单次抽取编译、运行期异常及断言失败诊断（可选附带源码上下文）。"""
+    """Extract compile, runtime, and assertion diagnostics from cumulative test failure logs."""
     patterns = DIAGNOSTIC_PATTERNS.get(language)
     if not patterns or not log.is_file():
         return []
@@ -225,4 +225,3 @@ def test_failure_diagnostics(language: str, log: Path, *, project: Path | None =
         if line.strip() and not line.lstrip().startswith("$ ") and not NOISE.search(line)
     ]
     return _attach_source_context(language, tail[-TAIL_FALLBACK_LINES:], project)
-

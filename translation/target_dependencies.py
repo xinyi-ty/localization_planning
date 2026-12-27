@@ -1,4 +1,4 @@
-"""从本批候选工程查询新公测依赖的已有目标业务符号。"""
+"""Query previously delivered target business symbols referenced by new public tests."""
 
 from collections import defaultdict, deque
 from pathlib import Path
@@ -13,7 +13,7 @@ def find_target_dependencies(
     graph: CodeGraph, language: str, original_tests: Path, project: Path,
     cases: list[dict], test_paths: list[Path], business_files: set[str],
 ) -> list[dict]:
-    """以组装后的实际位置查询，对外仍使用原始公测的三元键。"""
+    """Query assembled test positions in candidate project; report original 3-tuple keys."""
     graph.prepare(project, SDK_LANGUAGES[language])
     test_files = {path.relative_to(project).as_posix() for path in test_paths}
     nodes = defaultdict(list)
@@ -29,7 +29,7 @@ def find_target_dependencies(
             if (identity := original_key.get("testIdentity")) is not None:
                 candidates = [row for row in candidates if row.get("testIdentity") == identity]
         if len(candidates) > 1:
-            # 组装可能改变行号，保留真实原文和外层容器链能确认的候选。
+            # Assembly can shift line numbers; disambiguate using source text and enclosing containers.
             original_source = graph.content(origin, node=original_key)["source"].strip()
             candidates = [key for key in candidates
                           if graph.content(project, node=key)["source"].strip() == original_source]
@@ -40,7 +40,7 @@ def find_target_dependencies(
                     if [c["name"] for c in graph.location(project, key)["containers"]] == original_containers
                 ]
         if len(candidates) != 1:
-            raise ValueError(f"无法唯一定位组装后的公测：{case}，候选：{candidates}")
+            raise ValueError(f"Could not uniquely locate assembled test: {case}, candidates={candidates}")
 
         confirmed, visited = {}, set()
         queue = deque(candidates)
@@ -50,7 +50,7 @@ def find_target_dependencies(
             if identity in visited:
                 continue
             visited.add(identity)
-            # 继续追踪公测辅助代码，到达已交付的业务定义时记录该依赖。
+            # Traverse test helpers until reaching previously delivered business files.
             calls = graph.callees(project, key)["functions"]
             for call in calls:
                 callee = index_key(call)
@@ -59,9 +59,9 @@ def find_target_dependencies(
                     confirmed[index_identity(callee)] = callee
                 elif path in test_files:
                     queue.append(callee)
-        # 上游仅提供已解析的边，空列表表示未确认到已有目标依赖。
+        # Only resolved edges are returned; an empty list means no target dependency was confirmed.
         public_keys = {symbol_identity(key): symbol_key(key) for key in confirmed.values()}
         if len(public_keys) != len(confirmed):
-            raise ValueError(f"目标依赖三元定位键存在歧义：{case}")
+            raise ValueError(f"Ambiguous 3-tuple key for target dependencies of test: {case}")
         dependencies.append({"case": case, "dependencies": list(public_keys.values())})
     return dependencies

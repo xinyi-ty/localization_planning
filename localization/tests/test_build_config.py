@@ -1,4 +1,4 @@
-"""验证 Harbor 构建配置继承与按需组装失败边界。"""
+"""Tests for Harbor build-config inheritance and assembly failure boundaries."""
 
 from pathlib import Path
 import tomllib
@@ -48,7 +48,7 @@ def test_prepare_target_test_config_requires_primary_build_file(tmp_path: Path) 
     cand = tmp_path / 'cand'
     orig.mkdir()
     cand.mkdir()
-    with pytest.raises(ValueError, match='缺少主构建文件 Cargo.toml'):
+    with pytest.raises(ValueError, match='missing primary build file Cargo.toml'):
         build_config.prepare_target_test_config(
             'Rust', [{'filePath': 'tests/public_tests/a.rs'}], cand, original_tests=orig,
         )
@@ -59,7 +59,7 @@ def test_prepare_target_test_config_rejects_missing_rust_batch_file(tmp_path: Pa
     cand = tmp_path / 'cand'
     write(orig, 'Cargo.toml', '[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2021"\n')
     cand.mkdir()
-    with pytest.raises(ValueError, match='Rust 公测入口文件不在本批产物中'):
+    with pytest.raises(ValueError, match='Rust public test entry file is missing from this batch'):
         build_config.prepare_target_test_config(
             'Rust', [{'filePath': 'tests/public_tests/missing.rs'}], cand, original_tests=orig,
         )

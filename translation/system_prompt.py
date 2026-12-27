@@ -1,4 +1,4 @@
-"""逐批翻译指令、目标语言构建配置和消息构造。"""
+"""Batch translation instructions, language guidance, and message builders."""
 
 import json
 
@@ -52,7 +52,7 @@ Return the same JSON object as before, containing exactly create_files, edits, a
 
 def build_repair_messages(context: dict, build_files: dict[str, str],
                           diagnostics: list[str]) -> list[dict[str, str]]:
-    """把编译诊断与当前产物一起交给模型，要求只修正诊断指出的问题。"""
+    """Combine the translation system prompt with compiler/runtime diagnostics for repair."""
     system = build_translation_messages(context, build_files)[0]["content"]
     return [
         {"role": "system", "content": system + "\n\n" + REPAIR_PROMPT.format(
@@ -70,7 +70,7 @@ LANGUAGE_GUIDANCE = {
 }
 
 def build_translation_messages(context: dict, build_files: dict[str, str]) -> list[dict[str, str]]:
-    """基础提示词共享，后批附加续写约束和实际构建配置。"""
+    """Build system and user messages, appending incremental rules for subsequent batches."""
     system = SYSTEM_PROMPT if not context.get("existing_paths") else SYSTEM_PROMPT + "\n\n" + LATER_BATCH_PROMPT
     guidance = LANGUAGE_GUIDANCE[context["target_language"]]
     configuration = "\n\n".join(

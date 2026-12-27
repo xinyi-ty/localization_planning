@@ -1,4 +1,4 @@
-"""Stage 2 Harbor 构建配置继承、脚手架初始化与离线参数单元测试。"""
+"""Unit tests for Stage 2 Harbor build inheritance, scaffolding, and offline flags."""
 
 import json
 from pathlib import Path
@@ -84,13 +84,13 @@ def test_seed_initial_business_files_and_first_batch_edit(tmp_path: Path) -> Non
     assert (target / "src" / "lib.rs").is_file()
     assert not (target / "tests").exists()
 
-    # 空语言返回空集合
+    # Empty language returns an empty set
     py_orig = tmp_path / "py_orig"
     (py_orig / "public_tests").mkdir(parents=True)
     (py_orig / "public_tests" / "test_a.py").write_text("def test_a(): pass\n", encoding="utf-8")
     assert seed_initial_business_files(py_orig, tmp_path / "py_target", "Python") == set()
 
-    # 首批存在脚手架时允许使用 edits 直接修改
+    # Allow edits directly on the first batch when scaffold files already exist
     target_files = {"src/lib.rs": (target / "src" / "lib.rs").read_text(encoding="utf-8")}
     response = {
         "content": json.dumps({

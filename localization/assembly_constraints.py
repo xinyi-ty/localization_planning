@@ -1,4 +1,4 @@
-"""公测组装的前置约束计算、固定锚点提取与安全声明扩展。"""
+"""Assembly prerequisite constraints, fixed anchors, and safe declaration expansion."""
 from collections import defaultdict
 from copy import deepcopy
 from pathlib import Path
@@ -10,7 +10,7 @@ from .public_test_analysis import required_scopes, unit_identity, unit_reference
 
 
 def _container_lines(source: str, container: dict, language: str) -> set[int]:
-    """按上游返回的 containers 范围提取类头、外层类型壳与包/命名空间声明行。"""
+    """Extract class header, enclosing shell, and package/namespace lines from container spans."""
     first = container.get('declarationStartLine', container['startLine'])
     if language == 'Python':
         for tokens in python_statements(source):
@@ -45,7 +45,7 @@ _NON_DECLARATION_KINDS = {'namespace', 'module', 'package', 'file'}
 
 
 def file_declarations(analysis: dict, graph: CodeGraph) -> dict[str, list[dict]]:
-    """借助上游 getFileSymbols 收集公测文件内未作为函数单元的声明范围。"""
+    """Collect non-function declaration spans inside test files via getFileSymbols."""
     snapshot = analysis['snapshot']
     root = Path(snapshot['root'])
     indexed = {(unit['filePath'], unit['name'], unit['startLine']) for unit in analysis['units']}
@@ -71,7 +71,7 @@ def file_declarations(analysis: dict, graph: CodeGraph) -> dict[str, list[dict]]
 
 
 def _future_case_lines(analysis: dict, cases: list[dict]) -> dict[str, set[int]]:
-    """未进入本轮的用例范围，补回同文件声明时不得跨越。"""
+    """Line ranges belonging to future batches that must not be pulled in."""
     blocked: dict[str, set[int]] = {}
     for row in analysis['cases']:
         if row['case'] not in cases:
@@ -118,7 +118,7 @@ def _format_numbered_source(source: str, blocked: set[int]) -> str:
 def _expand_safe_declarations(
     original: str, kept: set[int], candidates: list[dict], language: str, blocked: set[int],
 ) -> tuple[set[int], list[dict]]:
-    """迭代收集保留代码引用、且不与未入选用例重叠的同文件声明行与声明记录。"""
+    """Iteratively add same-file declarations referenced by kept lines without touching future tests."""
     lines = original.splitlines(keepends=True)
     extra: set[int] = set()
     if not candidates:
@@ -142,7 +142,7 @@ def _expand_safe_declarations(
 def _collect_fixed_anchors(
     analysis: dict, cases: list[dict], selected_rows: list[dict],
 ) -> tuple[dict[str, set[int]], set]:
-    """收集本轮必保的容器壳、fixture、lifecycle hook 以及全选中文件的整文件范围。"""
+    """Collect mandatory container shells, fixtures, lifecycle hooks, and fully covered files."""
     fixed = defaultdict(set)
     hooks = set()
     selected_files = {row['case']['filePath'] for row in selected_rows}
@@ -185,7 +185,7 @@ def _collect_fixed_anchors(
         if (suite is None and unit['filePath'] in selected_files) or in_container or (
                 suite is not None and (unit['filePath'], suite) in selected_suites):
             hooks.add(unit_identity(unit))
-    # 文件内的用例已全部进入本轮时，整文件直接纳入固定范围原样保留，避免裁剪丢失通配导入或静态代码。
+    # Retain full file verbatim when every test in that file belongs to the current round.
     file_cases = defaultdict(list)
     for row in analysis['cases']:
         file_cases[row['case']['filePath']].append(row['case'])
@@ -199,7 +199,7 @@ def prepare_round(
     batches: dict[int, list[dict]], batch_no: int, previous_files: dict[str, str],
     analysis: dict, graph: CodeGraph,
 ) -> dict:
-    """准备累计用例、原文和验收规则。"""
+    """Prepare cumulative cases, numbered masked source, and validation constraints."""
     cases = [ref for index, refs in batches.items() if index <= batch_no for ref in refs]
     paths = [name for name, record in analysis['files'].items() if 'source' in record]
     files = prompt_files(analysis, paths)
@@ -208,7 +208,7 @@ def prepare_round(
 
     needed, declarations = required_scopes(analysis, cases, graph, extra_units=hooks)
     if any(row['case'] not in cases and unit_identity(row['unit']) in needed for row in analysis['cases']):
-        raise ValueError('本轮累计测试调用后批用例，当前分批无法组装')
+        raise ValueError('Current batch calls a future-batch test; batch plan cannot be assembled')
     required = [unit_reference(unit) for unit in analysis['units'] if unit_identity(unit) in needed]
     for unit in required:
         fixed[unit['filePath']].update(_line_span(unit))
@@ -217,13 +217,13 @@ def prepare_round(
     for row in analysis['cases']:
         unit = row['unit']
         if row['case'] not in cases and fixed.get(unit['filePath'], set()) & _line_span(unit):
-            raise ValueError(f"必保范围与后批用例重叠：{row['case']}")
+            raise ValueError(f"Required range overlaps a future-batch test: {row['case']}")
 
-    # 同文件非函数声明统一在 render_ranges 渲染后按实际保留代码补回。
+    # Non-function same-file declarations are restored by render_ranges based on kept code.
     declaration_candidates = file_declarations(analysis, graph)
     blocked_lines = _future_case_lines(analysis, cases)
     excluded_ranges = {name: _line_ranges(lines) for name, lines in sorted(blocked_lines.items()) if lines}
-    # 提示词标注行号并遮蔽未来用例，模型返回的范围仍定位到原文件。
+    # Annotate line numbers and mask future tests while keeping returned spans in original coordinates.
     for file in files:
         file['source'] = _format_numbered_source(
             file['source'], blocked_lines.get(file['filePath'], set()),

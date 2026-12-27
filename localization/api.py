@@ -1,4 +1,4 @@
-"""对外提供分批、组装、测试映射和源码获取。"""
+"""Facade providing batch planning, test assembly, mapping, and source extraction."""
 from collections.abc import Iterable, Iterator
 from copy import deepcopy
 from pathlib import Path
@@ -14,7 +14,7 @@ from .public_test_plan import plan_tests
 
 
 class Localization:
-    """绑定翻译对和上游客户端，提供规划、组装、映射与源码提取入口。"""
+    """Bind a translation pair and CodeGraph client for planning, assembly, mapping, and slicing."""
 
     def __init__(
         self,
@@ -26,7 +26,7 @@ class Localization:
     ) -> None:
         self.config = deepcopy(config)
         data = self.config["dataset"]
-        # 相对数据集路径以进程启动目录为基准。服务器配置使用绝对路径。
+        # Relative dataset paths resolve against the current working directory.
         self.root = Path(data["path"]).expanduser().resolve()
         self._source_directory = source_directory
         self._target_directory = target_directory
@@ -47,13 +47,13 @@ class Localization:
                 source = (repo / self._source_directory).resolve(strict=True)
                 target = (repo / self._target_directory).resolve(strict=True)
                 if any(not path.is_dir() or not path.is_relative_to(repo) for path in (source, target)):
-                    raise ValueError('工程目录不存在或越界')
+                    raise ValueError('Project directory does not exist or escapes repository root')
             self._current_project = {'name': name, 'repo': repo, 'source_root': source,
                                      'target_root': target, 'analysis': None, 'source_analysis': None}
         return self._current_project
 
     def _test_analysis(self, project: dict) -> dict:
-        """复用同一仓库的公测分析，每次调用都核对文件快照。"""
+        """Reuse public-test analysis for the active repository and verify its snapshot each call."""
         if project['analysis'] is None:
             project['analysis'] = analyze_tests(public_directories(project['target_root']), self.target, self.graph)
         check_snapshot(project['analysis']['snapshot'])
@@ -69,16 +69,16 @@ class Localization:
     def map_tests(
         self, repository_name: str, batches: dict[int | str, list[dict]],
     ) -> dict[int, list[dict]]:
-        """返回各批次经LLM核验并去重的源函数三元key。"""
+        """Return deduplicated, LLM-verified source symbol keys per batch."""
         return map_tests(self, self._project(repository_name), batches)
 
     @request_scope
     def plan_tests(
         self, translation_pair: str, repository_name: str,
     ) -> dict[int, list[dict]]:
-        """分批接口，返回批次编号到本批新增用例列表的映射。"""
+        """Plan incremental batches mapping batch numbers to newly added test cases."""
         if pair_name(translation_pair) != self.pair:
-            raise ValueError('请求翻译对与实例绑定的翻译对不一致')
+            raise ValueError('Requested translation pair does not match this Localization instance')
         return plan_tests(self._test_analysis(self._project(repository_name, fresh=True)), self.graph)
 
     @request_scope
@@ -87,7 +87,7 @@ class Localization:
         test_directories: str | Path | Iterable[str | Path],
         *, output_dir: str | Path | None = None,
     ) -> dict[int, list[str]]:
-        """根据分批结果返回各轮累计测试文件的路径。"""
+        """Return cumulative public-test file paths assembled for each batch."""
         analysis = self._assembly_analysis(test_directories)
         return assemble_tests(batches, analysis, self.graph, output_dir=output_dir)
 
@@ -96,7 +96,7 @@ class Localization:
         self, batches: dict[int | str, list[dict]],
         test_directories: str | Path | Iterable[str | Path], *, output_dir: Path,
     ) -> Iterator[tuple[int, list[str]]]:
-        """按需生成一轮累计公测，供仓库翻译主流程使用。"""
+        """Yield one cumulative public-test round at a time for repository translation."""
         analysis = self._assembly_analysis(test_directories)
         return iter_assembled_tests(batches, analysis, self.graph, output_dir=output_dir)
 
@@ -108,12 +108,11 @@ class Localization:
             return self._test_analysis(project)
         return analyze_tests(directories, self.target, self.graph)
 
-
     @request_scope
     def extract_source(self, repository_name: str, functions: list[dict]) -> dict:
-        """源码获取接口，返回入口源码范围和项目内外依赖。"""
+        """Extract entry source spans plus internal and external dependencies."""
         if not isinstance(functions, list) or not functions:
-            raise ValueError('functions须为非空列表')
+            raise ValueError('functions must be a non-empty list')
         normalized = {}
         for function in functions:
             key = symbol_key(function)

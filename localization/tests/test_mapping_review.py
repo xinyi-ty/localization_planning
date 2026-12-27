@@ -1,4 +1,4 @@
-"""映射核验的候选选择、拒绝匹配及回复边界。"""
+"""Tests for mapping review candidate selection, rejection, and reply validation."""
 import json
 
 import pytest
@@ -55,13 +55,13 @@ def test_invalid_review_raises(monkeypatch, content, finish):
         return {'content': content, 'finish_reason': finish}
 
     monkeypatch.setattr(llm, '_call_model', respond)
-    with pytest.raises(ValueError, match='核验回复无效'):
+    with pytest.raises(ValueError, match='Invalid mapping_candidates_review reply'):
         mapping.verify_candidates(CASE, 'test', CANDIDATES, RECORDS, 'Java', 'Python', [])
     assert len(calls) == (1 if finish != 'stop' else 3)
 
 
 def test_empty_first_review_reconfirms_each_candidate_with_direct_call_evidence(monkeypatch):
-    """首次核验为空时补上同名调用证据，并要求模型逐候选判定。"""
+    """Enrich empty first-stage review with direct call evidence and reconfirm per candidate."""
     calls = []
 
     def respond(messages):
@@ -84,7 +84,7 @@ def test_empty_first_review_reconfirms_each_candidate_with_direct_call_evidence(
 
 
 def test_reconfirm_without_selection_gives_up_the_case(monkeypatch):
-    """二次核验逐候选全部判否即放弃该用例，不再继续调用模型。"""
+    """Drop the test case when second-stage reconfirmation rejects all candidates."""
     calls = []
 
     def respond(messages):
@@ -102,7 +102,7 @@ def test_reconfirm_without_selection_gives_up_the_case(monkeypatch):
 
 
 def test_invalid_reconfirm_reply_raises_value_error(monkeypatch):
-    """二次核验自身回复无效（含格式修正）时显式抛 ValueError，不静默吞错。"""
+    """Raise ValueError explicitly when reconfirmation replies remain invalid after retries."""
     calls = []
 
     def respond(messages):
@@ -110,7 +110,7 @@ def test_invalid_reconfirm_reply_raises_value_error(monkeypatch):
         return {'content': '[]', 'finish_reason': 'stop'}
 
     monkeypatch.setattr(llm, '_call_model', respond)
-    with pytest.raises(ValueError, match='映射二次核验回复无效'):
+    with pytest.raises(ValueError, match='Invalid mapping_candidates_reconfirm reply'):
         mapping.verify_candidates(CASE, 'test', CANDIDATES, RECORDS, 'Java', 'Python', [])
     assert len(calls) == 4
 
@@ -132,7 +132,7 @@ def test_review_model_failure_is_propagated(monkeypatch):
     monkeypatch.setattr(llm, '_call_model', fail)
     with pytest.raises(OSError, match='model unavailable') as caught:
         mapping.verify_candidates(CASE, 'test', CANDIDATES, RECORDS, 'Java', 'Python', [])
-    assert '映射核验调用失败' in caught.value.__notes__[0]
+    assert 'mapping_candidates_review call failed' in caught.value.__notes__[0]
 
 
 def test_reviewed_mapping_deduplicates_and_feeds_source_extraction(tmp_path, monkeypatch):
@@ -295,7 +295,7 @@ def test_test_context_excludes_unrelated_same_file_helpers(tmp_path):
 
 
 def test_review_numbers_repairs_out_of_range_and_duplicate(monkeypatch):
-    """编号越界或重复时通过反馈机制修正并在后续轮次通过。"""
+    """Retry out-of-range or duplicate review numbers via unified feedback."""
     replies = iter([
         {'content': '[0]', 'finish_reason': 'stop'},
         {'content': '[1, 1]', 'finish_reason': 'stop'},
@@ -309,16 +309,16 @@ def test_review_numbers_repairs_out_of_range_and_duplicate(monkeypatch):
 
     monkeypatch.setattr(llm, '_call_model', respond)
     numbers = mapping_review.review_numbers(
-        'sys', {'case': {'name': 'test_add'}}, 2, '映射核验'
+        'sys', {'case': {'filePath': 'test_app.py', 'startLine': 1, 'name': 'test_add'}}, 2, 'candidates'
     )
     assert numbers == [2]
     assert len(calls) == 3
-    assert '1 到 2 之间' in calls[1][-1]['content']
-    assert '重复' in calls[2][-1]['content']
+    assert 'between 1 and 2' in calls[1][-1]['content']
+    assert 'duplicate' in calls[2][-1]['content']
 
 
 def test_verify_source_tests_reconfirms_empty_and_returns_empty_when_rejected(monkeypatch):
-    """源测筛选为空时触发逐候选复核；仍为空则直接返回空列表。"""
+    """Trigger per-candidate reconfirmation on empty source-test review; return [] if still empty."""
     candidates = [
         {'filePath': 'tests/test_a.py', 'name': 'test_a', 'startLine': 1, 'score': 0.65},
         {'filePath': 'tests/test_b.py', 'name': 'test_b', 'startLine': 1, 'score': 0.30},
@@ -328,7 +328,7 @@ def test_verify_source_tests_reconfirms_empty_and_returns_empty_when_rejected(mo
         index_identity(candidates[1]): {'key': ('tests/test_b.py', 'test_b', 1), 'source': 'def test_b(): pass'},
     }
 
-    # 1) 首次为空，复核选中 2 号候选
+    # 1) Stage 1 empty; reconfirmation selects candidate 2
     prompts_seen = []
     replies_reconfirm = iter([
         {'content': '[]', 'finish_reason': 'stop'},
@@ -348,7 +348,7 @@ def test_verify_source_tests_reconfirms_empty_and_returns_empty_when_rejected(mo
     assert selected == [candidates[1]]
     assert prompts_seen == [prompts.SOURCE_TEST_REVIEW_PROMPT, prompts.SOURCE_TEST_RECONFIRM_PROMPT]
 
-    # 2) 复核仍全否时，即使 Top-1 score >= 0.5 也不再回退，直接返回空列表
+    # 2) If reconfirmation still rejects all, return [] without score fallback
     replies_empty = iter([
         {'content': '[]', 'finish_reason': 'stop'},
         {'content': json.dumps([
@@ -361,7 +361,7 @@ def test_verify_source_tests_reconfirms_empty_and_returns_empty_when_rejected(mo
 
 
 def test_direct_business_fallback_when_source_tests_have_no_call_edges(tmp_path, monkeypatch):
-    """原语言测试没有可解析的业务调用边时，触发业务函数直召回核验；全部拒绝后返回空列表。"""
+    """Fall back to direct business retrieval when source tests yield no business edges."""
     service, _ = locator(tmp_path, source='Python', target='Java', public={
         'public_tests/AppTest.java': 'import org.junit.Test;\nclass AppTest {\n @Test void check() { assert add_values(1, 2) == 3; }\n}\n',
     }, sources={
@@ -371,7 +371,7 @@ def test_direct_business_fallback_when_source_tests_have_no_call_edges(tmp_path,
     service._embedding_model = ExampleEncoder()
     batches = service.plan_tests('Python_to_Java', 'sample')
 
-    # 1) 直召回后由 verify_candidates 确认选中 add_values
+    # 1) Direct retrieval selects add_values via verify_candidates
     def confirm_add(messages):
         payload = json.loads(messages[1]['content'])
         if messages[0]['content'] == prompts.MAPPING_REVIEW_PROMPT:
@@ -383,7 +383,7 @@ def test_direct_business_fallback_when_source_tests_have_no_call_edges(tmp_path,
     result = service.map_tests('sample', batches)
     assert [row['name'] for row in result[1]] == ['add_values']
 
-    # 2) verify_candidates 全部判空时，不再按同名证据保底，直接返回空列表
+    # 2) Return [] when verify_candidates rejects all direct candidates
     def reject_all(messages):
         if messages[0]['content'] == prompts.MAPPING_RECONFIRM_PROMPT:
             payload = json.loads(messages[1]['content'])
@@ -399,7 +399,7 @@ def test_direct_business_fallback_when_source_tests_have_no_call_edges(tmp_path,
 
 
 def test_direct_business_fallback_when_no_original_tests_exist(tmp_path, monkeypatch):
-    """源仓库没有原语言测试时，也能通过业务函数直召回进入后续阶段。"""
+    """Support direct business retrieval when the source repo has no source tests."""
     service, _ = locator(tmp_path, source='Python', target='Java', public={
         'public_tests/AppTest.java': 'import org.junit.Test;\nclass AppTest {\n @Test void check() { assert compute_sum(1, 2) == 3; }\n}\n',
     }, sources={

@@ -1,4 +1,4 @@
-"""从 Harbor 任务继承构建配置，并为候选工程生成运行所需的测试入口。"""
+"""Inherit build configuration from Harbor tasks and generate Rust batch test entries."""
 
 import json
 from pathlib import Path
@@ -19,13 +19,13 @@ _CARGO_HEADER_RE = re.compile(r"^\s*\[")
 
 
 def rust_modules(cases: list[dict]) -> dict[str, str]:
-    """用稳定的模块名把 Cargo 的报告标识对应回原测试文件。"""
+    """Map Rust test file paths to stable module names matching Cargo test output."""
     return {name: f"batch_{index}"
             for index, name in enumerate(sorted({case["filePath"] for case in cases}))}
 
 
 def _strip_cargo_test_targets(text: str) -> str:
-    """移除原 Cargo.toml 中的 [[test]] 段，保留 [package]、[lib]、[dependencies] 等配置。"""
+    """Drop original [[test]] sections while keeping [package], [lib], [dependencies], etc."""
     lines = text.splitlines(keepends=True)
     kept: list[str] = []
     skipping = False
@@ -43,7 +43,7 @@ def _strip_cargo_test_targets(text: str) -> str:
 
 
 def _rust_batch_cargo_toml(raw_toml: str) -> str:
-    """在去除原 [[test]] 段后挂接本批累计公测入口 public_batch。"""
+    """Replace original [[test]] entries with the cumulative public_batch test target."""
     stripped = _strip_cargo_test_targets(raw_toml)
     return stripped + '\n[[test]]\nname = "public_batch"\npath = "tests/public_batch.rs"\n'
 
@@ -51,12 +51,12 @@ def _rust_batch_cargo_toml(raw_toml: str) -> str:
 def prepare_target_test_config(
     language: str, cases: list[dict], project: Path, *, original_tests: Path,
 ) -> dict[str, str]:
-    """从原任务继承构建文件（Rust 动态生成 public_batch 入口），返回给提示词使用的只读原文。"""
+    """Copy task build files (generating tests/public_batch.rs for Rust) and return read-only text."""
     if language not in BUILD_FILES:
-        raise ValueError(f"不支持的目标语言：{language}")
+        raise ValueError(f"Unsupported target language: {language}")
     primary = BUILD_FILES[language][0]
     if not (original_tests / primary).is_file():
-        raise ValueError(f"Harbor 目标工程缺少主构建文件 {primary}：{original_tests}")
+        raise ValueError(f"Harbor target project is missing primary build file {primary}: {original_tests}")
 
     prompt_files: dict[str, str] = {}
     for filename in BUILD_FILES[language]:
@@ -80,7 +80,7 @@ def prepare_target_test_config(
         modules = rust_modules(cases)
         for name in modules:
             if not (project / name).is_file():
-                raise ValueError(f"Rust 公测入口文件不在本批产物中：{name}")
+                raise ValueError(f"Rust public test entry file is missing from this batch: {name}")
         batch_entry = "".join(
             f'#[path = {json.dumps(Path(name).relative_to("tests").as_posix())}]\nmod {module};\n'
             for name, module in modules.items()

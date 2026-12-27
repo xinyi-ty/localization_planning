@@ -1,4 +1,4 @@
-"""局部 LLM 任务的固定提示词与消息构造。"""
+"""System prompts and message builders for planning, assembly, and mapping review."""
 import json
 
 
@@ -120,7 +120,7 @@ Omit Markdown fences, explanations, and any extra text. If asked to correct a fo
 
 
 def build_messages(system_prompt: str, payload: dict) -> list[dict[str, str]]:
-    """组装任务规则与动态输入，原文随 JSON 一同发送。"""
+    """Combine system instructions with a JSON-serialized dynamic payload."""
     return [
         {'role': 'system', 'content': system_prompt},
         {'role': 'user', 'content': json.dumps(payload, ensure_ascii=False)},

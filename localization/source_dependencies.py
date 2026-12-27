@@ -1,4 +1,4 @@
-"""从上游 getFileImports 与 getFileSymbols 追踪依赖和原文范围。"""
+"""Trace imports and Python module-level dependencies via getFileImports and getFileSymbols."""
 from collections import defaultdict, deque
 from collections.abc import Callable
 from pathlib import PurePosixPath
@@ -30,7 +30,7 @@ def collect_file_dependencies(
     *,
     file_imports: Callable[[str], list[dict]],
 ) -> tuple[dict, list[dict]]:
-    """结合上游 getFileImports 收集跨文件导入行和外部依赖。"""
+    """Collect import line ranges and external dependencies via getFileImports."""
     dependency_ranges, external = {}, []
     for span in spans:
         file = span['filePath']
@@ -56,7 +56,7 @@ def _slice_lines(file_source: str, start: int, end: int) -> str:
 
 
 def _package_init_for_specifier(file: str, specifier: str, project_files: set[str]) -> str | None:
-    """当模块说明符指向包本身（如 from . import x）时返回其 __init__.py 路径。"""
+    """Return __init__.py path when a module specifier targets a package (e.g., from . import x)."""
     if not specifier or specifier == '__future__':
         return None
     relative = len(specifier) - len(specifier.lstrip('.'))
@@ -85,7 +85,7 @@ def collect_python_dependencies(
     file_imports: Callable[[str], list[dict]],
     file_symbols: Callable[[str], dict],
 ) -> tuple[dict, dict, list[dict]]:
-    """基于上游 getFileImports 和 getFileSymbols 追踪模块绑定、条件定义与包初始化语句。"""
+    """Trace Python module bindings, guarded definitions, and package init statements."""
     candidates, ranges, external = {}, {}, []
     external_seen: set[tuple[str, int]] = set()
     project_file_set = set(project_files)
@@ -138,7 +138,7 @@ def collect_python_dependencies(
                 targets = _resolution_targets(resolution)
                 pkg_init = _package_init_for_specifier(file, specifier, project_file_set)
                 if pkg_init and pkg_init not in targets and not binding['isWildcard']:
-                    # 如 from . import alias 需经过包 __init__.py 的再导出绑定。
+                    # Follow package __init__.py re-exports for imports such as `from . import alias`.
                     pending.append((pkg_init, {binding['importedName'] or local}))
                 for target in targets:
                     if binding['isWildcard'] or not binding['importedName']:

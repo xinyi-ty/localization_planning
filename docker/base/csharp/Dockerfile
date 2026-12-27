@@ -24,7 +24,7 @@ ENV DOTNET_ROLL_FORWARD=Major \
     LANG=C.UTF-8 \
     LC_ALL=C.UTF-8
 
-# 预拉取 net8.0 与 net7.0 测试依赖到 /root/.nuget/packages
+# Pre-fetch net8.0 and net7.0 test dependencies into /root/.nuget/packages
 RUN mkdir -p /tmp/warmup-net8/public_tests && cat << 'EOF' > /tmp/warmup-net8/TargetTests.csproj
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>

@@ -1,4 +1,4 @@
-"""Harbor 任务元数据加载与工作区路径隔离单元测试。"""
+"""Unit tests for Harbor task metadata loading and workspace path isolation."""
 
 from pathlib import Path
 import pytest
@@ -76,7 +76,7 @@ def test_load_valid_harbor_task(tmp_path: Path) -> None:
 
 def test_missing_task_toml_raises(tmp_path: Path) -> None:
     _write_harbor_task(tmp_path, toml_text=None)
-    with pytest.raises(ValueError, match="缺少 task.toml"):
+    with pytest.raises(ValueError, match="missing task.toml"):
         load_harbor_task(tmp_path, "Java_to_Python", "sample_repo")
 
 
@@ -86,7 +86,7 @@ def test_language_pair_mismatch_raises(tmp_path: Path) -> None:
         pair="Java_to_Python",
         toml_text=_valid_toml(pair="Python_to_Java", src="Python", tgt="Java"),
     )
-    with pytest.raises(ValueError, match="语言对不一致"):
+    with pytest.raises(ValueError, match="language pair mismatch"):
         load_harbor_task(tmp_path, "Java_to_Python", "sample_repo")
 
 

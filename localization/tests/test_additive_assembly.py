@@ -1,4 +1,4 @@
-"""模型选择原文范围、程序渲染并验收的回归。"""
+"""Regression tests for LLM line-range selection, rendering, and validation."""
 import json
 from pathlib import Path
 
@@ -68,7 +68,7 @@ def test_range_assembly_restores_graph_confirmed_helper(tmp_path, monkeypatch):
 def test_range_assembly_preserves_rust_commented_module_declaration(tmp_path, monkeypatch):
     entry = 'public_tests/main.rs'
     test_file = 'public_tests/checks.rs'
-    original = '// 保留原注释mod test_public_base;\nmod checks;\n'
+    original = '// keep original comment mod test_public_base;\nmod checks;\n'
     body = '#[test]\nfn test_first() { assert!(true); }\n'
     service, repo = locator(tmp_path, 'Python', 'Rust', {entry: original, test_file: body})
     batches = service.plan_tests('Python_to_Rust', 'sample')

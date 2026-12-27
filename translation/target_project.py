@@ -1,4 +1,4 @@
-"""准备目标候选工程，并发布通过累计公测的结果。"""
+"""Stage target candidate directories and atomically publish verified batches."""
 
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -11,13 +11,13 @@ from .file_tools import iter_business_files
 
 @dataclass
 class PublishedTranslation:
-    """当前正式工程已交付的业务文件与入口。"""
+    """Business files and implemented entries already published to the target project."""
 
     files: set[str] = field(default_factory=set)
     implemented: set[SymbolIdentity] = field(default_factory=set)
 
     def record(self, result: dict) -> None:
-        """更新已经通过公测并发布的本批交付。"""
+        """Record files and entries from a batch that passed cumulative public tests."""
         self.files.update(result["generated_files"])
         self.implemented.update(symbol_identity(key) for key in result["implemented"])
 
@@ -29,26 +29,26 @@ def prepare_candidate(
     project: Path,
     business_files: set[str],
 ) -> list[Path]:
-    """复制累计公测与资源，并加入前批已交付的业务文件。"""
+    """Copy assembled public tests/resources and overlay previously published business files."""
     if not assembled_tests:
-        raise ValueError("组装未提供本批公测文件")
+        raise ValueError("Assembly produced no public test files for this batch")
     for filename in assembled_tests:
         path = Path(filename).resolve(strict=True)
         if not path.is_file() or not path.is_relative_to(assembled):
-            raise ValueError(f"公测文件路径无效：{filename}")
+            raise ValueError(f"Invalid public test file path: {filename}")
     shutil.copytree(assembled, candidate)
     test_paths = sorted(path for path in candidate.rglob("*") if path.is_file())
     for filename in sorted(business_files):
         destination = candidate / filename
         if destination.exists():
-            raise ValueError(f"业务文件与本批公测或资源冲突：{filename}")
+            raise ValueError(f"Business file conflicts with public test or resource: {filename}")
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(project / filename, destination)
     return test_paths
 
 
 def publish_project(candidate: Path, project: Path, previous: Path) -> None:
-    """发布通过公测的候选目录，移动失败时恢复上一次正式目录。"""
+    """Swap verified candidate into the published project directory, rolling back on failure."""
     if project.exists():
         project.rename(previous)
     try:
@@ -58,12 +58,12 @@ def publish_project(candidate: Path, project: Path, previous: Path) -> None:
             try:
                 previous.rename(project)
             except OSError as restore_error:
-                exc.add_note(f"正式目录恢复失败，上一批仍保留在 {previous}：{restore_error}")
+                exc.add_note(f"Failed to restore published directory; previous batch remains at {previous}: {restore_error}")
         raise
 
 
 def seed_initial_business_files(original_tests: Path, target: Path, language: str) -> set[str]:
-    """将 Harbor 任务自带的初始业务脚手架（如 Rust src/*.rs）拷入正式工程并返回其相对路径集合。"""
+    """Copy initial business scaffold files (e.g., Rust src/*.rs) into the target project."""
     seeded: set[str] = set()
     for rel in iter_business_files(original_tests, language):
         dst = target / rel

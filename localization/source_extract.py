@@ -1,4 +1,4 @@
-"""源码获取接口的入口定位、依赖遍历与原文范围整理。"""
+"""Entry resolution, transitive dependency traversal, and source-range extraction."""
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 
 @dataclass
 class _SourceLookup:
-    """在一次提取内共用源码和位置查询，保留用于一致性检查的原文。"""
+    """Cache source text and graph lookups within one extraction call."""
 
     root: Path
     graph: CodeGraph
@@ -30,7 +30,7 @@ class _SourceLookup:
         if file not in self.sources:
             path = (self.root / file).resolve(strict=True)
             if not path.is_file() or not path.is_relative_to(self.root):
-                raise ValueError('上游源码文件越界：' + file)
+                raise ValueError('Upstream source file escapes repository root: ' + file)
             self.sources[file] = path.read_bytes().decode('utf-8-sig')
         return self.sources[file]
 
@@ -55,7 +55,7 @@ class _SourceLookup:
 
 
 def analyze_source(root: Path, language: str, graph: CodeGraph) -> dict:
-    """供映射与提取复用的源函数记录，每条同时保留key、原文和原生节点。"""
+    """Index source functions with their keys, raw source text, and native nodes."""
     snapshot = create_snapshot(root, [root])
     graph.prepare(root, SDK_LANGUAGES[language])
     functions = []
@@ -67,7 +67,7 @@ def analyze_source(root: Path, language: str, graph: CodeGraph) -> dict:
 
 
 def extract_source(service: "Localization", project: dict, functions: list[dict]) -> dict:
-    """按函数 key 定位入口单元，并汇总源码范围和外部导入依赖。"""
+    """Resolve entry keys to source spans and collect project/external dependencies."""
     inventory = service._source_analysis(project)
     root = Path(inventory['root'])
     graph, language = service.graph, service.source
@@ -81,7 +81,7 @@ def extract_source(service: "Localization", project: dict, functions: list[dict]
     pending, visited = deque((selector, True) for selector in entries), set()
     result = {'entry_units': [], 'dependencies': {'project': [], 'external': []}}
     entry_ranges, dependency_ranges = {}, {}
-    # 队列中的每项都是已确认的源码单元。文件查询只提供候选，不直接扩大交付范围。
+    # Every queued item is a confirmed unit; file queries only contribute candidates.
     while pending:
         selector, entry = pending.popleft()
         identity = index_identity(selector)
@@ -117,7 +117,7 @@ def extract_source(service: "Localization", project: dict, functions: list[dict]
                 target = lookup.owning_unit(index_key(target))
             pending.append((target, False))
 
-    # 多个入口和依赖可能覆盖同一单元，入口优先，范围按原始坐标去重。
+    # Deduplicate overlapping spans, giving entry units precedence over dependencies.
     result['entry_units'] = sorted(entry_ranges.values(), key=lambda r: (r['filePath'], r['startLine']))
     result['dependencies']['project'] = sorted(
         [span for key, span in dependency_ranges.items() if not any(
@@ -136,7 +136,7 @@ def _collect_unit_dependencies(
     nodes: list[dict],
     identifiers: set[str],
 ) -> dict[IndexIdentity, dict]:
-    """整理成员调用、非函数引用和类型关系。"""
+    """Collect member calls, non-function references, and type relations."""
     candidates = {}
     members = [node for node in nodes if any(
         node['filePath'] == span['filePath'] and span['startLine'] <= node['startLine'] <= span['endLine']
@@ -162,21 +162,21 @@ def _collect_unit_dependencies(
 def _resolve_entries(
     functions: list[dict], nodes: list[dict], lookup: _SourceLookup,
 ) -> list[dict]:
-    """公开输入用三元键定位函数或非函数业务符号，索引查询沿用上游完整定位键。"""
+    """Resolve public 3-tuple keys to indexed function or symbol keys."""
     entries = []
     for function in functions:
         candidates = [node for node in nodes if symbol_identity(function) == symbol_identity(node)]
         if len(candidates) > 1:
-            raise ValueError('入口函数三元定位键存在歧义：' + repr(function))
+            raise ValueError('Ambiguous 3-tuple key for entry function: ' + repr(function))
         if len(candidates) == 1:
             entries.append(lookup.owning_unit(candidates[0]))
             continue
         symbols = lookup.file_symbols(function['filePath'])['symbols']
         matched = [row for row in symbols if symbol_identity(row['key']) == symbol_identity(function)]
         if not matched:
-            raise ValueError('未找到入口函数：' + repr(function))
+            raise ValueError('Entry function not found: ' + repr(function))
         if len(matched) > 1:
-            raise ValueError('入口符号三元定位键存在歧义：' + repr(function))
+            raise ValueError('Ambiguous 3-tuple key for entry symbol: ' + repr(function))
         entries.append(matched[0]['key'])
     return entries
 
@@ -186,21 +186,18 @@ def referenced_names(source: str, language: str) -> set[str]:
 
 
 def source_ranges(content: dict, source: Callable[[str], str]) -> list[dict]:
-    """直接使用上游返回的分段坐标，按原文边界核验。"""
+    """Validate and convert upstream span coordinates against source file lines."""
     node = content['node']
     unit_name = node.get('qualifiedName', node['name'])
     spans = content.get('spans') or []
     if not spans:
-        raise ValueError('上游源码范围缺失：' + node['filePath'])
+        raise ValueError('Upstream source spans missing: ' + node['filePath'])
     result = []
     for item in spans:
         file = item['filePath']
         lines = source(file).splitlines()
         if not 1 <= item['startLine'] <= item['endLine'] <= len(lines):
-            raise ValueError('上游源码范围无效：' + file)
+            raise ValueError('Upstream source span out of bounds: ' + file)
         result.append({'filePath': file, 'name': unit_name,
                        'startLine': item['startLine'], 'endLine': item['endLine']})
     return result
-
-
-

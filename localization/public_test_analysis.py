@@ -1,4 +1,4 @@
-"""识别公测用例和源码范围，按需查询辅助代码的调用关系。"""
+"""Public-test case discovery, source spans, and on-demand call-graph collection."""
 from collections import defaultdict
 from collections.abc import Iterable
 import os
@@ -9,7 +9,7 @@ from .config import SDK_LANGUAGES, public_directories, language as normalize_lan
 from .file_context import SourceText, create_snapshot, snapshot_roots
 
 
-# 实例化与引用关系指向类型声明，这些声明不在 getAllFunctions 返回的函数单元中。
+# Instantiation and reference edges point to type declarations absent from getAllFunctions.
 DECLARATION_RELATIONS = ('instantiates', 'references')
 
 
@@ -19,7 +19,7 @@ EXTENSIONS = {'python': ('.py', '.pyi'), 'java': ('.java',), 'csharp': ('.cs',),
 
 def reference_identity(ref: dict) -> SymbolIdentity:
     if not isinstance(ref, dict) or set(ref) != {'filePath', 'name', 'startLine'}:
-        raise ValueError('用例必须包含filePath、name、startLine')
+        raise ValueError('Test reference must contain filePath, name, and startLine')
     return symbol_identity(ref)
 
 
@@ -32,13 +32,13 @@ def unit_identity(unit: dict) -> tuple[str, int, int]:
 
 
 def is_test(node: dict) -> bool:
-    """按上游 testIdentity 识别测试用例。"""
+    """Identify test cases using upstream testIdentity metadata."""
     identity = node.get('testIdentity')
     return isinstance(identity, dict) and identity.get('role') == 'case'
 
 
 def _collect_test_nodes(directories, root, files, language, graph):
-    """核对上游原文，收集公测用例、所属类型、文件导入与辅助定义。"""
+    """Verify upstream file contents and collect test cases, containers, imports, and helpers."""
     units, rows, file_imports = [], [], {}
     for directory in directories:
         prefix = directory.relative_to(root)
@@ -50,7 +50,7 @@ def _collect_test_nodes(directories, root, files, language, graph):
             relative = Path(file).relative_to(prefix).as_posix()
             content = graph.content(directory, file=relative)
             if content['source'].lstrip('\ufeff') != record['source'].lstrip('\ufeff'):
-                raise ValueError('SOURCE_CHANGED：上游原文与公测快照不一致')
+                raise ValueError('SOURCE_CHANGED: upstream content disagrees with public-test snapshot')
             file_imports[file] = graph.file_imports(directory, relative)['imports']
         for node in nodes:
             file = (prefix / node['filePath']).as_posix()
@@ -62,7 +62,7 @@ def _collect_test_nodes(directories, root, files, language, graph):
             first = span['startLine'] - 1
             last = span['endLine']
             if first < 0 or last > len(lines) or first >= last:
-                raise ValueError('上游测试节点行号越界')
+                raise ValueError('Upstream test node line range is out of bounds')
             start = len(''.join(lines[:first]).encode(files[file]['encoding']))
             end = len(''.join(lines[:last]).encode(files[file]['encoding']))
             text = ''.join(lines[first:last])
@@ -74,7 +74,7 @@ def _collect_test_nodes(directories, root, files, language, graph):
             units.append(unit)
             if test:
                 located = graph.location(directory, node)
-                # 公测输出使用工程相对路径，查询继续使用当前索引的原生节点。
+                # Public outputs use project-relative paths; queries keep index-local nodes.
                 ref = rebase_key(node, directory, root)
                 container = located.get('container')
                 scope = ''
@@ -106,12 +106,12 @@ def _collect_test_nodes(directories, root, files, language, graph):
                              'containers': containers,
                              'fixture_spans': fixture_spans, 'testIdentity': node.get('testIdentity')})
     if not rows:
-        raise ValueError('上游索引和测试标记未识别到公测用例')
+        raise ValueError('No public test cases recognized by upstream indexing')
     seen = set()
     for row in rows:
         identity = reference_identity(row['case'])
         if identity in seen:
-            raise ValueError(f"公测三元定位键无法区分同名节点：{row['case']}")
+            raise ValueError(f"Ambiguous 3-tuple key for public test case: {row['case']}")
         seen.add(identity)
     return units, rows, file_imports
 
@@ -119,14 +119,14 @@ def _collect_test_nodes(directories, root, files, language, graph):
 def analyze_tests(
     test_directories: str | Path | Iterable[str | Path], language: str, graph: CodeGraph,
 ) -> dict:
-    """在同一公测快照上识别用例、源码单元和文件内容。"""
+    """Analyze public-test cases, source units, and file contents over a single snapshot."""
     name = normalize_language(language)
     directories = [test_directories] if isinstance(test_directories, (str, Path)) else list(test_directories)
     directories = list(dict.fromkeys(Path(p).resolve(strict=True) for p in directories))
     if not directories or any(not p.is_dir() for p in directories):
-        raise ValueError('须提供原公测目录')
+        raise ValueError('At least one existing public-test directory is required')
     if any(a != b and a.is_relative_to(b) for a in directories for b in directories):
-        raise ValueError('测试目录不能相互嵌套')
+        raise ValueError('Test directories must not be nested inside one another')
     root = Path(os.path.commonpath(directories))
     if root in directories:
         root = root.parent
@@ -148,15 +148,15 @@ def analyze_tests(
 
 
 def indexed_test_key(graph: CodeGraph, project: Path, case: dict) -> tuple[Path, dict]:
-    """从原公测索引恢复公开用例对应的内部定位键。"""
+    """Recover the index-local key corresponding to a public test case reference."""
     origin = next((root for root in public_directories(project)
                    if (project / case['filePath']).is_relative_to(root)), None)
     if origin is None:
-        raise ValueError(f"用例不在原公测目录中：{case}")
+        raise ValueError(f"Test case is outside public-test directories: {case}")
     key = rebase_key(case, project, origin)
     matches = [row for row in graph.function_keys(origin) if symbol_key(row) == key]
     if len(matches) != 1:
-        raise ValueError(f"原公测三元定位键未唯一命中：{case}，候选：{matches}")
+        raise ValueError(f"Public test key did not match a unique indexed node: {case}, matches={matches}")
     return origin, matches[0]
 
 
@@ -166,14 +166,14 @@ def test_label(row: dict) -> str:
 
 
 def call_evidence(node: dict, response: dict) -> list[dict]:
-    """记录已解析的装饰与实例化关系，供核验引用。"""
+    """Record resolved decorator and instantiation relations for review prompts."""
     return [{'kind': kind, 'source': symbol_key(node), 'target': symbol_key(target)}
             for kind, field in (('decorates', 'decorators'), ('instantiates', 'instantiates'))
             for target in response[field]]
 
 
 def _test_calls(analysis, graph):
-    """按关系类别和公测范围收集必保项，类型关系单独作为证据。"""
+    """Collect intra-test call dependencies and type-declaration evidence."""
     snapshot = analysis['snapshot']
     root = Path(snapshot['root'])
     calls, evidence, targets = defaultdict(set), {}, defaultdict(list)
@@ -189,7 +189,7 @@ def _test_calls(analysis, graph):
                     key = relation[end]
                     key['filePath'] = (prefix / key['filePath']).as_posix()
                 evidence.setdefault(identity, []).append(relation)
-            # 保留索引内原始key供 getContent 定位，另存工程相对路径用于过滤。
+            # Keep index-local keys for getContent alongside project-relative paths for filtering.
             for field in DECLARATION_RELATIONS:
                 for item in response[field]:
                     targets[identity].append((directory, item, (prefix / item['filePath']).as_posix()))
@@ -208,7 +208,7 @@ def unit_evidence(analysis: dict, selected: Iterable[tuple[str, int, int]]) -> l
 def required_units(
     analysis: dict, cases: list[dict], graph: CodeGraph, *, extra_units: set[tuple[str, int, int]] | None = None,
 ) -> set[tuple[str, int, int]]:
-    """按需查询公测调用图，收集可达的必要代码单元。"""
+    """Query test call graphs on demand and collect transitively required units."""
     if 'calls' not in analysis:
         analysis['calls'], analysis['call_evidence'], analysis['relation_targets'] = _test_calls(analysis, graph)
     selected = {unit_identity(row['unit']) for row in analysis['cases'] if row['case'] in cases}
@@ -226,7 +226,7 @@ def required_units(
 def _declaration_scopes(
     analysis: dict, selected: set[tuple[str, int, int]], graph: CodeGraph,
 ) -> tuple[list[dict], set[tuple[str, int, int]]]:
-    """把已选单元实例化或引用的类型声明解析为原文范围，并收集声明内的成员单元。"""
+    """Resolve instantiated/referenced type declarations to spans and member units."""
     root = Path(analysis['snapshot']['root'])
     sources = {name for name, row in analysis['files'].items() if 'source' in row}
     indexed = {(unit['filePath'], unit['name'], unit['startLine']) for unit in analysis['units']}
@@ -234,7 +234,7 @@ def _declaration_scopes(
     for identity in sorted(selected):
         for directory, item, file in analysis['relation_targets'].get(identity, ()):
             key = symbol_key(item)
-            # 外部类型和已是函数单元的目标无需按声明保留。
+            # External types and already-indexed function units do not need declaration retention.
             if file not in sources or (file, key['name'], key['startLine']) in indexed:
                 continue
             content = graph.content(directory, node=index_key(item))
@@ -261,7 +261,7 @@ def required_scopes(
     analysis: dict, cases: list[dict], graph: CodeGraph,
     *, extra_units: set[tuple[str, int, int]] | None = None,
 ) -> tuple[set[tuple[str, int, int]], list[dict]]:
-    """在必保函数单元之外，纳入公测实例化或引用的类型声明及其成员单元。"""
+    """Expand required function units to include referenced type declarations and their members."""
     extra = set(extra_units or ())
     selected = set(required_units(analysis, cases, graph, extra_units=extra))
     while True:

@@ -1,4 +1,4 @@
-"""HTTP接口的薄客户端；不创建或管理Node进程。"""
+"""Thin HTTP client for codegraph_api; does not spawn or manage the Node process."""
 import json
 from urllib import request, error
 from contextvars import ContextVar
@@ -16,17 +16,17 @@ IndexIdentity = tuple[str, str, int, str]
 
 
 def symbol_key(value: dict) -> dict:
-    """从上游节点或映射候选提取三元key，附加分数和节点元数据留在原记录中。"""
+    """Extract the canonical (name, filePath, startLine) symbol key from a candidate or node."""
     if not isinstance(value, dict) or not {'name', 'filePath', 'startLine'} <= value.keys():
-        raise ValueError('符号引用必须包含name、filePath、startLine')
+        raise ValueError('Symbol reference must contain name, filePath, and startLine')
     name, file, line = value['name'], value['filePath'], value['startLine']
     if not isinstance(name, str) or not name.strip() or not isinstance(file, str) or not file:
-        raise ValueError('符号名称和路径不能为空')
+        raise ValueError('Symbol name and filePath must be non-empty strings')
     path = PurePosixPath(file)
     if path.is_absolute() or '..' in path.parts or '\\' in file or ':' in file or path.as_posix() != file:
-        raise ValueError('filePath须为规范的工程内相对路径')
+        raise ValueError('filePath must be a normalized repository-relative POSIX path')
     if type(line) is not int or line < 1:
-        raise ValueError('startLine须为正整数')
+        raise ValueError('startLine must be a positive integer')
     return {'name': name, 'filePath': file, 'startLine': line}
 
 
@@ -36,12 +36,12 @@ def symbol_identity(value: dict) -> SymbolIdentity:
 
 
 def index_key(value: dict) -> dict:
-    """保留上游对同一索引中的冲突符号提供的定位信息。"""
+    """Preserve upstream symbolId disambiguation metadata for colliding symbols."""
     key = symbol_key(value)
     if 'symbolId' in value:
         token = value['symbolId']
         if not isinstance(token, str) or not token:
-            raise ValueError('symbolId须为非空字符串')
+            raise ValueError('symbolId must be a non-empty string')
         key['symbolId'] = token
     return key
 
@@ -52,18 +52,20 @@ def index_identity(value: dict) -> IndexIdentity:
 
 
 def rebase_key(value: dict, from_root: str | Path, to_root: str | Path) -> dict:
-    """在工程与公测目录之间转换公开定位键，索引标识留在原索引。"""
+    """Rebase a public symbol key between repository and test-directory roots."""
     key = symbol_key(value)
     origin, target = Path(from_root).resolve(strict=True), Path(to_root).resolve(strict=True)
     path = (origin / key['filePath']).resolve(strict=True)
     if not path.is_file() or not path.is_relative_to(origin) or not path.is_relative_to(target):
-        raise ValueError('符号路径越过工程或索引范围')
+        raise ValueError('Symbol path escapes project or index root')
     return {**key, 'filePath': path.relative_to(target).as_posix()}
+
 
 _request_cache = ContextVar('localization_graph_cache', default=None)
 
+
 def request_scope(function: Callable[_P, _R]) -> Callable[_P, _R]:
-    """只复用一次公开接口调用内的图查询，结束即清空，不跨请求复用旧源码。"""
+    """Cache read-only graph queries within a single public API call."""
     @wraps(function)
     def wrapped(*args: _P.args, **kwargs: _P.kwargs) -> _R:
         token = _request_cache.set({})
@@ -72,7 +74,6 @@ def request_scope(function: Callable[_P, _R]) -> Callable[_P, _R]:
         finally:
             _request_cache.reset(token)
     return wrapped
-
 
 
 class GraphError(RuntimeError):
@@ -84,16 +85,16 @@ class GraphError(RuntimeError):
 class CodeGraph:
     def __init__(self, config):
         if not isinstance(config, dict) or not {"base_url", "timeout_seconds"} <= config.keys():
-            raise ValueError("CodeGraph配置需要base_url和timeout_seconds")
+            raise ValueError("CodeGraph config requires base_url and timeout_seconds")
         self.base_url = config["base_url"]
         self.timeout = config["timeout_seconds"]
         if not isinstance(self.base_url, str) or not self.base_url.startswith(("http://", "https://")) or type(self.timeout) not in {int, float} or self.timeout <= 0:
-            raise ValueError("CodeGraph地址或超时配置不合法")
+            raise ValueError("Invalid CodeGraph base_url or timeout_seconds")
         self.base_url = self.base_url.rstrip("/")
 
     def call(self, method, root, **parameters):
         cache = _request_cache.get()
-        # 文件原文查询用于末尾一致性核验，必须重新读取。
+        # File-level content reads verify live disk state and must bypass cache.
         reusable = method in {'getAllFunctions', 'getCallees', 'getLocation', 'getTypeContext', 'getDependencies', 'getFileImports', 'getFileSymbols'} or (
             method == 'getContent' and parameters.get('input', {}).get('kind') != 'file')
         key = (id(self), str(root), method, json.dumps(parameters, sort_keys=True))
@@ -122,12 +123,12 @@ class CodeGraph:
                 detail = {}
             raise GraphError(detail.get("code", "HTTP_ERROR"), detail.get("message", "HTTP " + str(exc.code)), detail) from exc
         except (error.URLError, TimeoutError, OSError) as exc:
-            raise GraphError("GRAPH_CONNECTION_ERROR", "CodeGraph连接失败或超时；索引超时不表示服务器操作已取消") from exc
+            raise GraphError("GRAPH_CONNECTION_ERROR", "CodeGraph connection failed or timed out") from exc
         except (ValueError, UnicodeError) as exc:
-            raise GraphError("GRAPH_PROTOCOL_ERROR", "CodeGraph未返回有效JSON") from exc
+            raise GraphError("GRAPH_PROTOCOL_ERROR", "CodeGraph did not return valid JSON") from exc
 
     def prepare(self, root, language):
-        """同步已有索引，首次读取工程时按指定语言建库。"""
+        """Sync an existing index or initialize a new one for the given language."""
         try:
             result = self.call("sync", root)
         except GraphError as exc:
@@ -140,13 +141,13 @@ class CodeGraph:
                     raise
                 result = self.call("sync", root)
         if not isinstance(result, dict) or result.get("success") is False or any(result.get(k) for k in ("filesErrored", "errors", "failedFilePaths")):
-            raise GraphError("GRAPH_INDEX_ERROR", "CodeGraph索引未完整完成")
+            raise GraphError("GRAPH_INDEX_ERROR", "CodeGraph index did not complete cleanly")
 
     def function_keys(self, root):
         return self.call("getAllFunctions", root)
 
     def functions(self, root):
-        """查出函数的原生范围，并保留上游附带的消歧键和测试身份。"""
+        """Fetch function spans while preserving upstream disambiguation and testIdentity metadata."""
         nodes = []
         for row in self.function_keys(root):
             result = self.content(root, node=row)
@@ -174,9 +175,9 @@ class CodeGraph:
         return result
 
     def file_imports(self, root: Path, file: str) -> dict:
-        """查询单文件的结构化导入及工程解析状态。"""
+        """Query structured imports and resolution status for a single file."""
         return self.call("getFileImports", root, filePath=file)
 
     def file_symbols(self, root: Path, file: str) -> dict:
-        """查询单文件的全部符号及模块级顶层语句块。"""
+        """Query all symbols and module-level top-level blocks for a single file."""
         return self.call("getFileSymbols", root, filePath=file)

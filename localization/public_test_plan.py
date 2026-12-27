@@ -1,4 +1,4 @@
-"""分批接口及批次校验。"""
+"""LLM-based public-test batch planning and plan contract validation."""
 from copy import deepcopy
 import logging
 
@@ -14,18 +14,18 @@ SOFT_SPLIT_MAX_BATCH_CASES = 3
 
 
 def ordered_batches(batches: dict, *, require_contiguous: bool) -> dict[int, list]:
-    """统一批次键，完整计划要求编号从 1 连续递增。"""
+    """Normalize batch keys to sorted ints; full plans must be contiguous from 1."""
     if not isinstance(batches, dict) or not batches:
-        raise llm.FeedbackError('批次计划须为非空字典')
+        raise llm.FeedbackError('Batch plan must be a non-empty JSON object')
     result = {}
     for index, refs in batches.items():
         if isinstance(index, str) and index.isascii() and index.isdigit() and str(int(index)) == index:
             index = int(index)
         if type(index) is not int or index < 1 or index in result or not isinstance(refs, list) or not refs:
-            raise llm.FeedbackError('批次编号须为不重复正整数，每批须有用例')
+            raise llm.FeedbackError('Batch keys must be unique positive integers with non-empty case lists')
         result[index] = refs
     if require_contiguous and sorted(result) != list(range(1, len(result) + 1)):
-        raise llm.FeedbackError('批次编号须从1连续递增')
+        raise llm.FeedbackError('Batch numbers must be contiguous starting from 1')
     return dict(sorted(result.items()))
 
 
@@ -34,33 +34,33 @@ def _validate_batches(batches, cases, *, require_all):
     known = {reference_identity(case) for case in cases}
     selected = [reference_identity(ref) for refs in batches.values() for ref in refs]
     if len(selected) != len(set(selected)) or not set(selected) <= known:
-        raise llm.FeedbackError('批次用例重复或无法在当前公测中定位')
+        raise llm.FeedbackError('Batch plan contains duplicate or unknown public test cases')
     if require_all and set(selected) != known:
-        raise llm.FeedbackError('批次遗漏公测用例')
+        raise llm.FeedbackError('Batch plan omits one or more public test cases')
     return batches
 
 
 def finalize_batches(
     batches: dict[int | str, list[dict]], analysis: dict, *, require_all: bool = False,
 ) -> dict[int, list[dict]]:
-    """校验调用方批次，组装要求完整覆盖，映射可处理其中一部分。"""
+    """Validate caller-supplied batches; assembly requires full coverage, mapping allows subsets."""
     return deepcopy(_validate_batches(batches, (row['case'] for row in analysis['cases']),
                                       require_all=require_all))
 
 
 def parse_plan_reply(response: dict) -> dict[int | str, list[int]]:
-    """解析批次编号和各批新增用例的整数编号。"""
+    """Parse batch numbers and per-batch integer case numbers from an LLM reply."""
     batches = llm.json_response(response)
     if not batches:
-        raise llm.ReplyFormatError('分批回复须包含至少一批')
+        raise llm.ReplyFormatError('Batch plan reply must contain at least one batch')
     for batch, numbers in batches.items():
         if not isinstance(numbers, list) or not numbers or any(type(number) is not int for number in numbers):
-            raise llm.ReplyFormatError(f'第 {batch} 批须为非空用例编号列表，编号须为整数')
+            raise llm.ReplyFormatError(f'Batch {batch} must be a non-empty list of integer case numbers')
     return batches
 
 
 def validate_plan(batches: dict, cases: list[dict], dependencies: list[dict]) -> dict[int, list[dict]]:
-    """核对完整用例集以及已经确认的公测调用顺序。"""
+    """Verify full test coverage and dependency ordering across batches."""
     result = _validate_batches(batches, cases, require_all=True)
     owners = {reference_identity(case): number for number, batch in result.items() for case in batch}
     for edge in dependencies:
@@ -68,16 +68,16 @@ def validate_plan(batches: dict, cases: list[dict], dependencies: list[dict]) ->
         required = reference_identity(edge['requires'])
         if owners[required] > owners[case]:
             raise llm.FeedbackError(
-                f"分批违反公测调用约束：第 {owners[case]} 批 {edge['case']} "
-                f"依赖第 {owners[required]} 批 {edge['requires']}"
+                f"Batch plan violates public-test dependency order: batch {owners[case]} {edge['case']} "
+                f"depends on batch {owners[required]} {edge['requires']}"
             )
     return result
 
 
 def plan_tests(analysis: dict, graph: CodeGraph) -> dict[int, list[dict]]:
-    """结合原公测和已确认的调用关系生成并校验完整批次。"""
+    """Generate and validate incremental test batches from public tests and call dependencies."""
     check_snapshot(analysis['snapshot'])
-    # 编号仅在本次分批中使用，还原时从同一清单取回原始用例记录。
+    # Integer numbers exist only for this planning request and map back to original case records.
     cases = {}
     numbered_cases = []
     case_units = {}
@@ -108,7 +108,7 @@ def plan_tests(analysis: dict, graph: CodeGraph) -> dict[int, list[dict]]:
         try:
             batches = {batch: [cases[number] for number in numbers] for batch, numbers in selected.items()}
         except KeyError as exc:
-            raise llm.FeedbackError(f'分批回复包含清单外用例编号：{exc.args[0]}') from exc
+            raise llm.FeedbackError(f'Batch plan contains unknown case number: {exc.args[0]}') from exc
         validated = validate_plan(batches, list(cases.values()), linked_cases)
         if not granularity_checked and len(cases) >= SOFT_SPLIT_MIN_TOTAL_CASES:
             oversized = [(no, len(items)) for no, items in validated.items()
@@ -117,15 +117,16 @@ def plan_tests(analysis: dict, graph: CodeGraph) -> dict[int, list[dict]]:
                 granularity_checked = True
                 no, count = oversized[0]
                 raise llm.FeedbackError(
-                    f'第 {no} 批包含 {count} 个用例过多，请按独立功能或文件继续拆分为每批不超过 '
-                    f'{SOFT_SPLIT_MAX_BATCH_CASES} 个用例的小批次，并保持依赖顺序'
+                    f'Batch {no} contains {count} cases, which is too large; split by independent '
+                    f'feature or file into batches of at most {SOFT_SPLIT_MAX_BATCH_CASES} cases '
+                    'while preserving dependency order'
                 )
         return validated
 
     try:
-        result, response = llm.request_with_feedback(messages, validate_reply, '分批', max_retries=2)
+        result, response = llm.request_with_feedback(messages, validate_reply, 'planning', max_retries=2)
     except (ValueError, OSError) as exc:
-        logger.error('纯LLM分批失败：%s', exc)
+        logger.error('Batch planning failed: %s', exc)
         raise
-    logger.info('纯LLM分批完成，用量：%s', response.get('usage'))
+    logger.info('Batch planning finished (usage=%s)', response.get('usage'))
     return result

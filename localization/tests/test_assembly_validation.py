@@ -1,4 +1,4 @@
-"""原文范围组装的导入和编译指令约束。"""
+"""Import restoration and compiler-directive constraints for line-range assembly."""
 import pytest
 
 from localization import assembly
@@ -49,7 +49,7 @@ def test_render_ranges_rejects_flat_pair_and_preserves_rust_grouped_use(tmp_path
     second_case = next(row['case'] for row in analysis['cases'] if row['case']['name'] == 'test_second')
     batches = {1: [first_case], 2: [second_case]}
     stage = assembly.prepare_round(batches, 1, {}, analysis, service.graph)
-    with pytest.raises(ValueError, match=r'\[起始行, 结束行\]'):
+    with pytest.raises(ValueError, match=r'\[startLine, endLine\]'):
         assembly.render_ranges({'tests/public_tests/test_goto.rs': [5, 9]}, analysis, stage['constraints']['fixed_lines'])
     files = assembly.render_ranges({'tests/public_tests/test_goto.rs': [[5, 9]]}, analysis, stage['constraints']['fixed_lines'])
     rendered = files['tests/public_tests/test_goto.rs']
@@ -107,7 +107,7 @@ JAVA_NESTED = (
 
 
 def test_nested_declaration_referenced_by_retained_case_is_restored(tmp_path):
-    """上游 getCallees 不感知同文件嵌套类型的静态调用，组装须按引用补回声明与连带导入。"""
+    """Restore same-file nested type declarations and their imports when referenced by kept code."""
     path = 'src/test/java/com/example/demo/public_tests/PublicOperatorsClassTest.java'
     service, _ = locator(tmp_path, source='Python', target='Java', public={path: JAVA_NESTED})
     analysis = service._test_analysis(service._project('sample'))
@@ -126,7 +126,7 @@ def test_nested_declaration_referenced_by_retained_case_is_restored(tmp_path):
 
 
 def test_unreferenced_nested_declaration_is_not_restored(tmp_path):
-    """保留代码未引用的同文件声明不应被补回。"""
+    """Do not pull in unreferenced same-file declarations."""
     java = (
         'package com.example.demo.public_tests;\n'
         'import org.junit.jupiter.api.Test;\n'
@@ -149,7 +149,7 @@ def test_unreferenced_nested_declaration_is_not_restored(tmp_path):
 
 
 def test_python_multiline_import_missing_from_selection_is_reconstructed(tmp_path):
-    """多行括号导入完全不在选定范围时，应按实际引用重构补回且不引入未用符号。"""
+    """Reconstruct referenced names from omitted multi-line imports without pulling unused symbols."""
     source = (
         'from __future__ import annotations\n'
         'from src.gpu_burn_drv import (\n'
@@ -174,7 +174,7 @@ def test_python_multiline_import_missing_from_selection_is_reconstructed(tmp_pat
 
 
 def test_python_multiline_import_partial_selection_does_not_leave_half_block(tmp_path):
-    """多行括号导入只有部分行落入选定范围时，应重构为完整单行而不会报语法错误。"""
+    """Reconstruct a partially selected multi-line import cleanly without syntax errors."""
     source = (
         'from src.gpu_burn_drv import (\n'
         '    CUDA_SUCCESS,\n'
@@ -188,7 +188,7 @@ def test_python_multiline_import_partial_selection_does_not_leave_half_block(tmp
     )
     service, _, analysis, batches = stages(tmp_path, source=source)
     stage = assembly.prepare_round(batches, 1, {}, analysis, service.graph)
-    # 故意选中多行 import 的中间几行（2..3），制造半块括号。
+    # Deliberately select middle lines (2..3) of a multi-line import to simulate a partial slice.
     files = assembly.render_ranges({'public_tests/test_app.py': [[2, 3], [7, 8]]}, analysis, stage['constraints']['fixed_lines'])
     rendered = files['public_tests/test_app.py']
     assert 'from src.gpu_burn_drv import checkError' in rendered
@@ -196,9 +196,9 @@ def test_python_multiline_import_partial_selection_does_not_leave_half_block(tmp
     assembly._validate_files(files, stage['constraints'], analysis, service.graph)
 
 
-@pytest.mark.xfail(strict=True, reason='等待上游 codegraph_api 修复问题 2：无别名 import pkg.sub 的 localName 语义错误')
+@pytest.mark.xfail(strict=True, reason='Blocked on upstream codegraph_api issue 2: unaliased import pkg.sub reports wrong localName')
 def test_python_dotted_import_preserved_without_spurious_alias(tmp_path):
-    """点分无别名导入 import pkg.sub 重构时不应误写成 import pkg.sub as pkg。"""
+    """Unaliased dotted import pkg.sub must not be rewritten as import pkg.sub as pkg."""
     source = (
         'import pkg.sub\n'
         'import unused_mod\n\n'

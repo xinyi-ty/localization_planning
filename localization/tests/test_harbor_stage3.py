@@ -1,4 +1,4 @@
-"""Stage 3 Harbor Verifier 覆盖层过滤与离线容器验收测试。"""
+"""Tests for Stage 3 Harbor verifier overlay filtering and offline verification."""
 
 from pathlib import Path
 
@@ -25,7 +25,7 @@ def test_stage_business_overlay_filters_readonly_and_build_files(tmp_path: Path)
     assert not (overlay / "Cargo.toml").exists()
     assert not (overlay / "tests").exists()
 
-    # 独立 CLI 模式（business_files=None）同样只收集业务源码
+    # Standalone mode (business_files=None) also stages only business source files
     overlay_auto = tmp_path / "overlay_auto"
     staged_auto = _stage_business_overlay(translated, overlay_auto, "Rust", None)
     assert staged_auto == ["src/lib.rs"]

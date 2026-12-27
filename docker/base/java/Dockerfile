@@ -23,7 +23,7 @@ ENV JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64 \
     LANG=C.UTF-8 \
     LC_ALL=C.UTF-8
 
-# 预拉取 Java 项目的 Maven 插件与依赖到本地仓库 /root/.m2
+# Pre-fetch Maven plugins and common Java dependencies into /root/.m2
 RUN mkdir -p /tmp/warmup/src/main/java /tmp/warmup/src/test/java && cat << 'EOF' > /tmp/warmup/pom.xml
 <project xmlns="http://maven.apache.org/POM/4.0.0"
          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
@@ -144,7 +144,7 @@ RUN cd /tmp/warmup && mvn -B -q dependency:go-offline test-compile surefire:test
     && rm -rf /tmp/warmup
 
 
-# 额外使用阶段2实际目标 pom.xml 模板预热（不带 junit4，确保 hamcrest 2.2 等传递依赖全量离线就绪）
+# Warm up the target pom.xml template (without junit4) so transitive dependencies such as hamcrest 2.2 are cached offline
 RUN mkdir -p /tmp/warmup2/src/test/java && cat << 'EOF' > /tmp/warmup2/pom.xml
 <project xmlns="http://maven.apache.org/POM/4.0.0">
   <modelVersion>4.0.0</modelVersion>

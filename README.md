@@ -324,8 +324,11 @@ All outputs for a model are written under `<output_dir>/<LLM_MODEL>/`:
 - `workspace/<PAIR>/<REPO>/source_project/`: Isolated copy of the reference source repository
 - `workspace/<PAIR>/<REPO>/input/target_project/`: Original target build config and public tests
 - `workspace/<PAIR>/<REPO>/target_project/`: Latest target translation that passed all cumulative public tests
-- `logs/<PAIR>/run_summary.json`: Pair-level summary listing passed, failed, skipped tasks and final `reward`
+- `logs/all_pairs_summary.json`: Cross-pair aggregate summary (when `dataset.all_pairs: true`) with pass/fail/skip/private-pass counts and total `metrics`
+- `logs/<PAIR>/run_summary.json`: Pair-level summary listing passed, failed, skipped tasks, final `reward`, and aggregated `metrics`
+- `logs/<PAIR>/<REPO>/run.log`: Unified formatted log (`translation.*` and `localization.*` INFO records) for the repository run
+- `logs/<PAIR>/<REPO>/summary.json`: Repository status, per-batch outcomes, Harbor verification result, and structured `metrics` (`elapsed_seconds`, `llm` calls/tokens/latency by stage, `repair_rounds`)
 - `logs/<PAIR>/<REPO>/plan.json`: Full batch plan returned by `plan_tests`
 - `logs/<PAIR>/<REPO>/assembly/round_NNN/target_project/`: Materialized cumulative public tests per round
-- `logs/<PAIR>/<REPO>/batch_NNN/`: Per-batch `assembly.json`, `mapping.json`, `source_ranges.json`, LLM request/response logs, compiler/test logs, and batch `summary.json`
+- `logs/<PAIR>/<REPO>/batch_NNN/`: Per-batch `assembly.json`, `mapping.json`, `source_ranges.json`, LLM request/response logs, compiler/test logs, and batch `summary.json` (including per-batch `metrics`)
 - `logs/<PAIR>/<REPO>/harbor_verifier/`: Offline private-test artifacts (`verifier/reward.txt`, `reward.json`, `report.json`, `effective_fix.patch`, `public_test_output.log`, `private_test_output.log`)

@@ -1,4 +1,4 @@
-"""执行 Docker 公测，核对报告中的用例和实例状态。"""
+"""Execute offline Docker public tests and verify reported test-case outcomes."""
 
 from collections import Counter
 from collections.abc import Iterator
@@ -19,7 +19,7 @@ TestIdentity = tuple[str, str]
 
 
 def _java_classname(qualified_name: str, package: str | None) -> str:
-    """将上游 Java qualifiedName 转为 Surefire XML 使用的二进制类名（包用 .，内部类用 $）。"""
+    """Convert Java qualifiedName to Surefire binary class name ('.' for package, '$' for nested)."""
     parts = qualified_name.split("::")[:-1]
     if not parts:
         return ""
@@ -29,7 +29,7 @@ def _java_classname(qualified_name: str, package: str | None) -> str:
 
 
 def _python_scope(file: Path, classname: str) -> str:
-    """从 pytest XML 的 file 与 classname 剥离模块路径，提取测试类链并组装作用域标识。"""
+    """Strip module prefix from pytest XML classname to match file::Class scope."""
     file_posix = file.as_posix()
     if not classname:
         return file_posix
@@ -48,7 +48,7 @@ def _python_scope(file: Path, classname: str) -> str:
 def expected_tests(
     language: str, cases: list[dict], original_tests: Path, graph: CodeGraph,
 ) -> Counter[TestIdentity]:
-    """使用原文件行号和上游完整限定名生成预期用例多重集，对齐各运行器报告格式。"""
+    """Build expected test-case multiset aligned with each target runner's report format."""
     modules = rust_modules(cases) if language == "Rust" else {}
     if language in {"Python", "C++", "Java", "C#"}:
         for directory in public_directories(original_tests):
@@ -71,29 +71,29 @@ def expected_tests(
                     owner = ".".join(parts)
                     key = (f"{file}::{owner}" if owner else file, name)
                 elif not parts:
-                    raise ValueError(f"上游未返回测试类的完整限定名：{file}:{line}")
+                    raise ValueError(f"Upstream did not return qualifiedName for test class: {file}:{line}")
                 elif language == "Java":
                     containers = graph.location(origin, indexed_key)["containers"]
                     package = next((c["name"] for c in containers if c["kind"] == "namespace"), None)
                     key = (_java_classname(qualified, package), name)
                 else:
-                    # C#：CLR 嵌套类在 TRX 中用 + 连接，双方统一用 . 对齐。
+                    # C#: normalize nested CLR class separator '+' in TRX reports to '.'.
                     key = (".".join(parts), name)
             if key in expected:
-                raise ValueError(f"测试报告无法区分同名累计用例：{file}:{line} {key}")
+                raise ValueError(f"Test report cannot distinguish duplicate cumulative test: {file}:{line} {key}")
         expected[key] += 1
     if not expected:
-        raise ValueError("累计预期用例为空")
+        raise ValueError("Expected cumulative test set is empty")
     return expected
 
 
 def normalized_name(name: str) -> str:
-    """去掉报告中的参数文本或参数实例编号。"""
+    """Strip parameterization suffixes from reported test names."""
     return re.split(r"[\[(]", name, maxsplit=1)[0].strip()
 
 
 def xml_results(language: str, reports: list[Path], project: Path) -> Iterator[tuple[TestIdentity, bool]]:
-    """保留报告中每个实例的状态，确保跳过、失败和额外用例都可见。"""
+    """Yield every test instance outcome so skipped, failed, and extra cases remain visible."""
     for report in reports:
         root = ET.parse(report).getroot()
         if language == "C#":
@@ -118,7 +118,7 @@ def xml_results(language: str, reports: list[Path], project: Path) -> Iterator[t
                 key = (row.attrib["classname"], normalized_name(name))
             else:
                 suite = row.attrib["classname"].split("/")
-                # 参数化套件展示为 Prefix/Suite，也可能在末尾附加类型编号。
+                # Parameterized suites appear as Prefix/Suite, optionally with a trailing numeric type index.
                 suite_name = suite[-2] if suite[-1].isdigit() and len(suite) > 1 else suite[-1]
                 key = (suite_name, name.split("/", 1)[0])
             passed = (not any(row.find(status) is not None for status in ("failure", "error", "skipped"))
@@ -128,12 +128,12 @@ def xml_results(language: str, reports: list[Path], project: Path) -> Iterator[t
 
 
 def _rust_results(list_file: Path, log: Path) -> list[tuple[TestIdentity, bool]]:
-    """基于 Cargo --list --format=terse 清单逐条核对执行输出，兼容 should_panic 与子模块同名。"""
+    """Verify Cargo test output against `cargo test --list --format=terse`."""
     if not list_file.is_file():
-        raise RuntimeError(f"Cargo 公测清单缺失，详见 {log}")
+        raise RuntimeError(f"Cargo test list file is missing; see {log}")
     listed = re.findall(r"(?m)^(batch_\d+::\S+): test$", list_file.read_text(encoding="utf-8", errors="replace"))
     if not listed or len(set(listed)) != len(listed):
-        raise RuntimeError(f"Cargo 公测清单为空或包含重复路径，详见 {log}")
+        raise RuntimeError(f"Cargo test list is empty or contains duplicate paths; see {log}")
 
     output = log.read_text(encoding="utf-8", errors="replace")
     summaries = re.findall(
@@ -141,10 +141,10 @@ def _rust_results(list_file: Path, log: Path) -> list[tuple[TestIdentity, bool]]
         output,
     )
     if len(summaries) != 1:
-        raise RuntimeError(f"Cargo 公测汇总缺失或不唯一，详见 {log}")
+        raise RuntimeError(f"Cargo test result summary is missing or ambiguous; see {log}")
     passed_count, failed_count, ignored_count = (int(value) for value in summaries[0])
     if passed_count + failed_count + ignored_count != len(listed):
-        raise RuntimeError(f"Cargo 公测执行总数与清单不一致，详见 {log}")
+        raise RuntimeError(f"Cargo executed test count does not match listed tests; see {log}")
 
     results: list[tuple[TestIdentity, bool]] = []
     for full_path in listed:
@@ -153,7 +153,7 @@ def _rust_results(list_file: Path, log: Path) -> list[tuple[TestIdentity, bool]]
             output,
         )
         if len(statuses) != 1:
-            raise RuntimeError(f"Cargo 公测报告缺少或重复条目 {full_path}，详见 {log}")
+            raise RuntimeError(f"Cargo test report is missing or duplicates {full_path}; see {log}")
         key = (full_path.split("::", 1)[0], full_path.rsplit("::", 1)[-1])
         results.append((key, statuses[0] == "ok"))
     return results
@@ -170,7 +170,7 @@ def _docker_run_tests(
     extra_args: tuple[str, ...] = (),
     label: str,
 ) -> subprocess.CalledProcessError | subprocess.TimeoutExpired | None:
-    """在离线 Harbor 基础镜像中执行 run_tests.sh，写入命令日志并返回非零退出异常。"""
+    """Execute docker/run_tests.sh in an offline base image and log stdout/stderr."""
     script = Path(__file__).resolve().parents[1] / "docker" / "run_tests.sh"
     command = [
         "docker", "run", "--rm", "--pull", "never", "--network", "none",
@@ -188,24 +188,24 @@ def _docker_run_tests(
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
             return exc
         except OSError as exc:
-            raise RuntimeError(f"{label}未完成，详见 {log}") from exc
+            raise RuntimeError(f"{label} could not complete; see {log}") from exc
     return None
 
 
 def probe_compilation(
     language: str, cases: list[dict], project: Path, logs: Path, *, base_image: str,
 ) -> list[str]:
-    """只编译或收集本批累计公测，返回可供模型修正的诊断；通过时返回空列表。"""
+    """Run compile/collect probe only; return extracted diagnostics or empty list on success."""
     log = logs / "probe.log"
     exc = _docker_run_tests(
         language, sorted({case["filePath"] for case in cases}), project, log,
-        base_image=base_image, extra_args=("probe",), label="编译探测",
+        base_image=base_image, extra_args=("probe",), label="Compile probe",
     )
     if exc is None:
         return []
     diagnostics = extract_diagnostics(language, log, project=project)
     if isinstance(exc, subprocess.TimeoutExpired) and not diagnostics:
-        return [f"编译探测超时（{exc.timeout}s），请检查是否存在编译期无限递归或宏展开死循环"]
+        return [f"Compile probe timed out ({exc.timeout}s); check for infinite recursion or macro expansion loops"]
     return diagnostics
 
 
@@ -219,23 +219,26 @@ def run_target_tests(
     *,
     base_image: str,
 ) -> dict:
-    """在 Harbor 离线基础镜像运行本批累计公测，并按原用例身份核对报告。"""
+    """Run cumulative public tests offline and validate reported case identities."""
     expected = expected_tests(language, cases, original_tests, graph)
     log = logs / "tests.log"
     exc = _docker_run_tests(
         language, sorted({case["filePath"] for case in cases}), project, log,
         base_image=base_image,
         extra_mounts=("--mount", f"type=bind,source={logs},target=/test_logs"),
-        label="容器公测",
+        label="Container public tests",
     )
     if isinstance(exc, subprocess.TimeoutExpired):
         diagnostics = test_failure_diagnostics(language, log, project=project)
-        timeout_note = f"容器公测执行超时（{exc.timeout}s），可能存在死锁、死循环、阻塞等待或未设置为 daemon 的后台线程未退出"
-        failure = RuntimeError(f"容器公测超时未完成（{exc.timeout}s），详见 {log}")
+        timeout_note = (
+            f"Container public tests timed out ({exc.timeout}s); check for deadlocks, "
+            "infinite loops, blocking waits, or non-daemon background threads"
+        )
+        failure = RuntimeError(f"Container public tests timed out ({exc.timeout}s); see {log}")
         failure.repair_diagnostics = [*diagnostics, timeout_note]
         raise failure from exc
     if exc is not None:
-        failure = RuntimeError(f"容器公测命令失败，退出码 {exc.returncode}，详见 {log}")
+        failure = RuntimeError(f"Container public tests failed with exit code {exc.returncode}; see {log}")
         failure.repair_diagnostics = test_failure_diagnostics(language, log, project=project)
         raise failure from exc
 
@@ -251,7 +254,7 @@ def run_target_tests(
         else:
             reports = [logs / "build/results.xml"]
         if not reports or any(not path.is_file() for path in reports):
-            raise RuntimeError(f"公测报告缺失，详见 {log}")
+            raise RuntimeError(f"Public test report is missing; see {log}")
         results = list(xml_results(language, reports, project))
 
     observed: Counter[TestIdentity] = Counter(key for key, _ in results)
@@ -260,12 +263,13 @@ def run_target_tests(
         missing = sorted((expected - observed).elements())
         extra = sorted((observed - expected).elements())
     else:
-        # Python/C++/Java/C# 的参数化测试会展开多条同键实例，预期按单用例计数，因此只核对身份集合。
+        # Parameterized tests in Python/C++/Java/C# emit multiple instances per key; compare identity sets.
         missing = sorted(set(expected) - set(observed))
         extra = sorted(set(observed) - set(expected))
     if not results or missing or extra or failed:
         failure = RuntimeError(
-            f"公测报告未通过：缺少 {missing}，额外 {extra}，失败或跳过 {sorted(failed)}，详见 {log}"
+            f"Public test report failed: missing={missing}, extra={extra}, "
+            f"failed_or_skipped={sorted(failed)}; see {log}"
         )
         diagnostics = test_failure_diagnostics(language, log, project=project)
         failure.repair_diagnostics = diagnostics

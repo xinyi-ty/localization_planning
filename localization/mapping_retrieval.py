@@ -1,4 +1,4 @@
-"""向量嵌入加载、符号词提取与相似度混合检索。"""
+"""Embedding encoder, normalized symbol extraction, and hybrid retrieval."""
 from collections.abc import Iterable
 import logging
 from pathlib import Path
@@ -25,7 +25,7 @@ COMMON_SYMBOLS = {
 
 
 class JinaEmbeddings:
-    """一个实例加载一次权重，逐块编码以控制8GB显卡上的显存使用。"""
+    """Load embedding weights once per instance and encode chunk by chunk to limit VRAM use."""
 
     def __init__(self, model_path: str | Path, *, settings: dict) -> None:
         self.query_prompt = settings['query_prompt']
@@ -39,29 +39,29 @@ class JinaEmbeddings:
             dtype=torch.float16 if self.device.type == 'cuda' else torch.float32,
             attn_implementation='sdpa',
         ).to(self.device).eval()
-        logger.info('Jina模型已加载 device=%s path=%s', self.device, path)
+        logger.info('Loaded Jina embedding model device=%s path=%s', self.device, path)
 
     def encode(self, texts: list[str], *, query: bool) -> dict:
-        """返回归一化向量及所属输入编号，长代码分块保留全部Token。"""
+        """Return normalized embeddings and owner indices, chunking long inputs with overlap."""
         prompt = self.query_prompt if query else self.document_prompt
         prefix = self.tokenizer.encode(prompt, add_special_tokens=False)
         if type(self.max_length) is not int or self.max_length <= len(prefix) + CHUNK_OVERLAP:
-            raise ValueError('mapping.max_length 必须是大于前缀长度和重叠 Token 数之和的整数')
+            raise ValueError('mapping.max_length must be an int greater than len(prefix) + CHUNK_OVERLAP')
         capacity = self.max_length - len(prefix)
         vectors, owners = [], []
         with torch.inference_mode():
             for index, text in enumerate(texts):
                 tokens = self.tokenizer.encode(text, add_special_tokens=False)
                 if not tokens:
-                    raise ValueError('待编码源码不能为空')
-                # 相邻块重叠，降低调用或断言刚好跨越切分点的影响。
+                    raise ValueError('Input text for embedding cannot be empty')
+                # Overlap consecutive chunks so calls or assertions straddling boundaries stay intact.
                 offset = 0
                 while offset < len(tokens):
                     part = prefix + tokens[offset:offset + capacity]
                     input_ids = torch.tensor([part], dtype=torch.long, device=self.device)
                     attention_mask = torch.ones_like(input_ids)
                     output = self.model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
-                    # 官方模型采用最后一个有效Token的隐藏状态作为代码向量。
+                    # Use the last token hidden state as recommended by the Jina code embedding model.
                     vector = F.normalize(output.last_hidden_state[:, -1].float(), p=2, dim=1)
                     vectors.append(vector.cpu())
                     owners.append(index)
@@ -71,13 +71,14 @@ class JinaEmbeddings:
                     offset += capacity - CHUNK_OVERLAP
         return {'vectors': torch.cat(vectors), 'owners': owners}
 
+
 def _canonical_symbol(name: str) -> str:
-    """将跨语言标识符归一化为小写字母数字串，兼容蛇形与驼峰命名。"""
+    """Normalize cross-language identifiers to lowercase alphanumerics (snake/camel tolerant)."""
     return re.sub(r'[^a-z0-9]+', '', name.lower())
 
 
 def _extract_symbol_tokens(names: Iterable[str]) -> set[str]:
-    """统一归一化标识符并过滤过短词与通用关键字。"""
+    """Normalize identifiers and drop short or overly generic tokens."""
     tokens: set[str] = set()
     for name in names:
         canonical = _canonical_symbol(name)
@@ -87,7 +88,7 @@ def _extract_symbol_tokens(names: Iterable[str]) -> set[str]:
 
 
 def _query_symbols(context: str) -> set[str]:
-    """从目标公测上下文提取非通用标识符，用于补充召回候选。"""
+    """Extract distinctive identifiers from target public-test context."""
     return _extract_symbol_tokens(re.findall(r'\b[A-Za-z_]\w*\b', context))
 
 
@@ -96,7 +97,7 @@ def _rank_with_symbol_bonus(
     query_symbols: set[str], entry_symbols: dict[int, set[str]],
     *, limit: int = SOURCE_TEST_LIMIT,
 ) -> list[dict]:
-    """保留向量前 top_k，并按目标公测符号名命中补充少量高相关候选。"""
+    """Keep top-K embedding matches and append a few symbol-overlap bonus candidates."""
     similarities = (query_vectors @ documents['vectors'].T).amax(dim=0)
     scores: dict[int, float] = {}
     for score, owner in zip(similarities.tolist(), documents['owners']):
@@ -113,8 +114,7 @@ def _rank_with_symbol_bonus(
 
 
 def _business_symbol_tokens(record: dict) -> set[str]:
-    """提取业务函数名称及限定名中的有效符号词，用于直接召回加权。"""
+    """Extract symbol tokens from a business entry's name and qualified name."""
     qualified = record['node'].get('qualifiedName') or ''
     parts = re.split(r'::|\.', qualified) if qualified else []
     return _extract_symbol_tokens([record['key']['name'], *parts])
-

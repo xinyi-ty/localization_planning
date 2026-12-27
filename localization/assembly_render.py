@@ -1,4 +1,4 @@
-"""按选定行区间原位渲染公测源码，并补回或裁剪跨语言导入绑定。"""
+"""In-place line-range rendering of public tests with cross-language import handling."""
 from collections import Counter
 import re
 import symtable
@@ -8,7 +8,7 @@ from .file_context import code_text
 
 
 def _render_python_import(entry: dict, lines: list[str], needed: list[dict]) -> str:
-    """根据上游 getFileImports 结构化字段重构单行合法 Python 导入。"""
+    """Reconstruct a single-line Python import from structured getFileImports metadata."""
     first_line = lines[entry['startLine'] - 1]
     ending = '\r\n' if first_line.endswith('\r\n') else ('\n' if first_line.endswith('\n') else '')
     if first_line.lstrip().startswith('from '):
@@ -31,15 +31,15 @@ def render_ranges(
     *, declarations: dict[str, list[dict]] | None = None,
     blocked_lines: dict[str, set[int]] | None = None,
 ) -> dict[str, str]:
-    """合并已确认的原文行和模型范围，按原位渲染。"""
+    """Merge confirmed fixed lines with model-selected ranges and render in source order."""
     originals = {name: row['source'] for name, row in analysis['files'].items() if 'source' in row}
     if not isinstance(selection, dict) or not selection.keys() <= originals.keys() or not (selection or fixed_lines):
-        raise ValueError('组装范围为空或包含未知路径')
+        raise ValueError('Assembly range selection is empty or contains unknown file paths')
     files = {}
     for name in sorted(selection.keys() | fixed_lines.keys()):
         spans = selection.get(name, [])
         if not isinstance(spans, list) or (name in selection and not spans):
-            raise ValueError(f'{name} 的保留范围须为非空列表')
+            raise ValueError(f'Line ranges for {name} must be a non-empty list')
         lines = originals[name].splitlines(keepends=True)
         fixed_for_file = fixed_lines.get(name, ())
         if len(fixed_for_file) == len(lines) and set(fixed_for_file) == set(range(1, len(lines) + 1)):
@@ -50,10 +50,12 @@ def render_ranges(
         chunks = {n: lines[n - 1] for n in fixed_for_file}
         for span in spans:
             if not isinstance(span, list) or len(span) != 2:
-                raise ValueError(f'{name} 的保留范围须为 [起始行, 结束行]')
+                raise ValueError(f'Each range for {name} must be a two-element list [startLine, endLine]')
             first, last = span
             if type(first) is not int or type(last) is not int or not end < first <= last <= len(lines):
-                raise ValueError(f'{name} 的保留范围越界、重叠或未按原文顺序排列：{first}–{last}')
+                raise ValueError(
+                    f'Range {first}-{last} for {name} is out of bounds, overlapping, or out of order'
+                )
             end = last
             chunks.update((n, lines[n - 1]) for n in range(first, last + 1) if n not in file_blocked)
         if not chunks:
@@ -75,7 +77,7 @@ def render_ranges(
 
 
 def _required_import_lines(file_imports: list[dict] | tuple[dict, ...], candidate: str, language: str) -> set[int]:
-    """从上游 getFileImports 结构化导入判断仍在使用的原文行。"""
+    """Identify import lines still referenced in candidate code using getFileImports data."""
     if language not in {'Rust', 'Java', 'C#', 'C++'}:
         return set()
     bindings: dict[str, list[tuple[int, ...]]] = {}
@@ -83,7 +85,7 @@ def _required_import_lines(file_imports: list[dict] | tuple[dict, ...], candidat
     for entry in file_imports:
         first, last = entry['startLine'], entry['endLine']
         span = tuple(range(first, last + 1))
-        # 上游未给出任何绑定时（C# 命名空间 using、C/C++ include）无法判断引用，保守整行保留。
+        # Retain full lines conservatively when upstream supplies no bindings (e.g., using/include/wildcard).
         if not entry['bindings'] or any(binding['isWildcard'] for binding in entry['bindings']):
             wildcards.update(span)
         for binding in entry['bindings']:
@@ -97,7 +99,7 @@ def _required_import_lines(file_imports: list[dict] | tuple[dict, ...], candidat
 
 
 def _python_references(text, name):
-    """保留原有导入仍被引用的校验。"""
+    """Collect referenced names from Python symtable."""
     table = symtable.symtable(text, name, 'exec')
     references = {symbol.get_name() for symbol in table.get_symbols() if symbol.is_referenced()}
     scopes = table.get_children()
@@ -112,7 +114,7 @@ def _python_references(text, name):
 def _restore_python_imports(
     source: str, chunks: dict[int, str], file: str, file_imports: list[dict] | tuple[dict, ...],
 ) -> None:
-    """统一基于上游 getFileImports 保留 __future__，并对单行/多行顶层导入按引用裁剪或重构补回。"""
+    """Keep __future__ imports and prune or restore top-level Python imports via getFileImports."""
     lines = source.splitlines(keepends=True)
     imports, other_imports = [], []
     for entry in file_imports:
@@ -127,7 +129,7 @@ def _restore_python_imports(
                 and not any(binding['isWildcard'] for binding in entry['bindings'])):
             in_chunks = any(n in chunks for n in span)
             all_in_chunks = all(n in chunks for n in span)
-            # 先移除残缺多行导入，避免 symtable 解析半块括号时抛 IndentationError/SyntaxError。
+            # Drop partial multi-line imports before calling symtable to avoid syntax errors.
             if in_chunks and not all_in_chunks:
                 for n in span:
                     chunks.pop(n, None)

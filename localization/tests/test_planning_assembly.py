@@ -1,4 +1,4 @@
-"""LLM 分批和原文范围组装的接口与失败处理。"""
+"""Tests for LLM batch planning and line-range assembly contracts."""
 import json
 from pathlib import Path
 import sys
@@ -74,9 +74,9 @@ def test_pure_plan_failure_is_reported_without_fallback(tmp_path, monkeypatch, c
     monkeypatch.setattr(llm, '_call_model', reply)
     with pytest.raises((ValueError, OSError)):
         service.plan_tests('Java_to_Python', 'sample')
-    assert '纯LLM分批失败' in caplog.text
+    assert 'Batch planning failed' in caplog.text
     if failure in {'unknown', 'zero'}:
-        assert '清单外用例编号' in caplog.text
+        assert 'unknown case number' in caplog.text
     assert len(calls) == (1 if failure in {'network', 'truncated'} else 3)
 
 
@@ -94,7 +94,7 @@ def test_plan_repairs_invalid_number_format_once(tmp_path, monkeypatch, invalid_
 
     monkeypatch.setattr(llm, '_call_model', reply)
     assert len(service.plan_tests('Java_to_Python', 'sample')) == 2
-    assert len(calls) == 2 and '编号须为整数' in calls[1][-1]['content']
+    assert len(calls) == 2 and 'integer case numbers' in calls[1][-1]['content']
 
 
 @pytest.mark.parametrize('failure', ['network', 'json', 'full_source', 'truncated',
@@ -131,7 +131,7 @@ def test_assembly_failure_publishes_no_partial_output(tmp_path, monkeypatch, cap
     with pytest.raises((ValueError, OSError)):
         service.assemble_tests(batches, repo/'target_project/public_tests', output_dir=output)
     assert len(calls) == (2 if failure in {'network', 'truncated'} else 4) and not output.exists()
-    assert '失败' in caplog.text
+    assert 'failed' in caplog.text
 
 
 def test_fenced_assembly_retries_with_validation_error(tmp_path, monkeypatch):
@@ -151,7 +151,7 @@ def test_fenced_assembly_retries_with_validation_error(tmp_path, monkeypatch):
     monkeypatch.setattr(llm, '_call_model', reply)
     rounds = service.assemble_tests(batches, repo/'target_project/public_tests', output_dir=tmp_path/'rounds')
     assert len(requests) == 3
-    assert '越界' in requests[1]['validation_error']
+    assert 'out of bounds' in requests[1]['validation_error']
     assert 'previous_selection' in requests[1] and '99' in requests[1]['previous_selection']
     assert Path(rounds[1][0]).read_text(encoding='utf-8') == SOURCE.splitlines(keepends=True)[0]
     assert Path(rounds[2][0]).read_text(encoding='utf-8') == SOURCE
@@ -320,7 +320,7 @@ def test_plan_checks_dependencies_through_public_test_helpers(tmp_path, monkeypa
 
     monkeypatch.setattr(llm, '_call_model', reply)
     if order == 'later':
-        with pytest.raises(ValueError, match='违反公测调用约束.*test_a.*test_b'):
+        with pytest.raises(ValueError, match='violates public-test dependency order.*test_a.*test_b'):
             service.plan_tests('Java_to_Python', 'sample')
     else:
         plan = service.plan_tests('Java_to_Python', 'sample')
@@ -361,7 +361,7 @@ def test_assembly_preserves_confirmed_owner_and_test_markers(
 
 
 def test_plan_repairs_dependency_violation_and_missing_case_with_feedback(tmp_path, monkeypatch):
-    """分批阶段遇到缺漏用例与跨批依赖冲突时，通过反馈重试修正成功。"""
+    """Recover from omitted cases and dependency violations via feedback retries."""
     source = (
         'def helper():\n    return 1\n\n'
         'def test_first():\n    assert helper() == 1\n\n'
@@ -376,7 +376,7 @@ def test_plan_repairs_dependency_violation_and_missing_case_with_feedback(tmp_pa
         if len(calls) == 1:
             return {'content': json.dumps({'1': numbers[:1]}), 'finish_reason': 'stop'}
         if len(calls) == 2:
-            # 故意把被依赖用例放到后面批次
+            # Deliberately place the required case into a later batch
             return {'content': json.dumps({'1': [numbers[1]], '2': [numbers[0]]}), 'finish_reason': 'stop'}
         return {'content': json.dumps({'1': numbers}), 'finish_reason': 'stop'}
 
@@ -384,8 +384,8 @@ def test_plan_repairs_dependency_violation_and_missing_case_with_feedback(tmp_pa
     batches = service.plan_tests('Java_to_Python', 'sample')
     assert len(batches) == 1
     assert len(calls) == 3
-    assert '批次遗漏公测用例' in calls[1][-1]['content']
-    assert '依赖' in calls[2][-1]['content']
+    assert 'omits one or more public test cases' in calls[1][-1]['content']
+    assert 'dependency' in calls[2][-1]['content']
 
 
 def test_plan_tests_soft_split_feedback_retries_once_and_allows_inseparable_fallback(tmp_path, monkeypatch):
@@ -407,11 +407,11 @@ def test_plan_tests_soft_split_feedback_retries_once_and_allows_inseparable_fall
     monkeypatch.setattr(llm, '_call_model', fake_send)
     batches = service.plan_tests('Java_to_Python', 'sample')
     assert len(calls) == 2
-    assert '不超过 3 个用例' in calls[1][-1]['content']
+    assert 'at most 3 cases' in calls[1][-1]['content']
     assert list(batches) == [1, 2, 3]
     assert [len(v) for v in batches.values()] == [2, 2, 2]
 
-    # 第二次仍无法拆小时放行通过，不阻断主流程
+    # Allow the plan through on the second attempt if it remains unsplit
     calls.clear()
     monkeypatch.setattr(llm, '_call_model', lambda messages: (
         calls.append(messages) or {'content': json.dumps({'1': [1, 2, 3, 4, 5, 6]}), 'finish_reason': 'stop'}

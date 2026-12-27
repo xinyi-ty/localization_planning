@@ -1,4 +1,4 @@
-"""公测组装同构复核、模型反馈循环与沙箱物化发布。"""
+"""Public-test assembly isomorphism checks, feedback retries, and sandboxed publishing."""
 from collections import Counter
 from collections.abc import Iterator
 import logging
@@ -23,9 +23,9 @@ logger = logging.getLogger(__name__)
 def _validate_files(
     files: dict[str, str], constraints: dict, analysis: dict, graph: CodeGraph,
 ) -> None:
-    """通过隔离的上游索引检查用例，按原文核对已识别的定义。"""
+    """Re-index assembled files in isolation and verify exact test and definition fidelity."""
     originals = {name: row for name, row in analysis['files'].items() if 'source' in row}
-    # 校验始终使用新目录，避免同步覆盖原公测索引或使用上一轮节点缓存。
+    # Always validate in a fresh directory to avoid overwriting the source index or reusing stale cache.
     with tempfile.TemporaryDirectory(prefix='localization-check-') as temporary:
         target = Path(temporary) / 'target_project'
         roots = [target / name for name in constraints['target_layout']]
@@ -39,7 +39,7 @@ def _validate_files(
                 compile(raw, name, 'exec', dont_inherit=True)
             path.write_bytes(raw)
         observed = analyze_tests(roots, constraints['language'], graph)
-    # 生成文件的行号会变化，以所属类型、名称和原文关联原始用例，保留出现次数。
+    # Line numbers shift in assembled files, so match cases by path, owner, name, and source text.
     def case_signature(result, row):
         unit = next(unit for unit in result['units'] if unit_identity(unit) == unit_identity(row['unit']))
         return row['case']['filePath'], row['container'], test_label(row), unit['source'].strip()
@@ -48,32 +48,37 @@ def _validate_files(
     if actual != expected:
         missing = [f'{file} {owner}.{name}' for file, owner, name, _ in (expected - actual).elements()]
         extra = [f'{file} {owner}.{name}' for file, owner, name, _ in (actual - expected).elements()]
-        raise ValueError(f'上游复核发现未来用例、遗漏或重复用例：缺失或原文不符 {missing}，额外 {extra}')
-    # 按原始定义核对正文，保留辅助代码与当前轮测试的实际实现。
+        raise ValueError(
+            f'Assembled suite mismatch (missing, modified, future, or duplicate tests): '
+            f'missing_or_changed={missing}, extra={extra}'
+        )
+    # Verify exact body text for required test and helper definitions.
     required = {unit_identity(ref) for ref in constraints['required_units']}
     present = Counter((unit['filePath'], unit['source'].strip()) for unit in observed['units'])
     required_counts = Counter((unit['filePath'], unit['source'].strip()) for unit in analysis['units']
                               if unit_identity(unit) in required)
     if required_counts - present:
-        raise ValueError('组装改变或遗漏上游已识别的测试或辅助定义')
+        raise ValueError('Assembly modified or omitted a required test or helper definition')
     for declaration in constraints.get('required_declarations', ()):
         name = declaration['filePath']
         original_lines = originals[name]['source'].splitlines(keepends=True)
         text = ''.join(original_lines[declaration['startLine'] - 1:declaration['endLine']])
         if text not in files.get(name, ''):
             raise ValueError(
-                f"组装遗漏或改动了公测实例化或引用的类型声明：{name} {declaration['qualifiedName']}"
-                f"（原文第 {declaration['startLine']}–{declaration['endLine']} 行）")
+                f"Assembly omitted or modified a type declaration referenced by public tests: "
+                f"{name} {declaration['qualifiedName']} "
+                f"(original lines {declaration['startLine']}-{declaration['endLine']})"
+            )
     original_helpers = Counter((unit['filePath'], unit['source'].strip()) for unit in analysis['units']
                                if unit['kind'] != 'test')
     actual_helpers = Counter((unit['filePath'], unit['source'].strip()) for unit in observed['units']
                              if unit['kind'] != 'test')
     if actual_helpers - original_helpers:
-        raise ValueError('组装改变了辅助定义的原始实现')
+        raise ValueError('Assembly altered the original implementation of a helper definition')
 
 
 def _assemble_round(stage: dict, analysis: dict, graph: CodeGraph, number: int) -> dict[str, str]:
-    """向模型请求源码范围，校验未通过时按统一反馈机制重试。"""
+    """Request line-range selections from the LLM and retry via feedback on validation failure."""
     constraints = stage['constraints']
     payload = {**stage['context'], 'constraints': constraints}
 
@@ -83,7 +88,7 @@ def _assemble_round(stage: dict, analysis: dict, graph: CodeGraph, number: int) 
             files = render_ranges(selection, analysis, constraints['fixed_lines'],
                                   declarations=stage.get('file_declarations'),
                                   blocked_lines=stage.get('blocked_lines'))
-            logger.info('LLM组装完成，用量：%s', response.get('usage'))
+            logger.info('Assembly LLM call finished for round %d (usage=%s)', number, response.get('usage'))
             _validate_files(files, constraints, analysis, graph)
         except (ValueError, SyntaxError) as exc:
             if isinstance(exc, llm.FeedbackError) or str(exc).startswith('SOURCE_CHANGED'):
@@ -107,7 +112,7 @@ def _assemble_round(stage: dict, analysis: dict, graph: CodeGraph, number: int) 
     files, _ = llm.request_with_feedback(
         build_messages(RANGE_ASSEMBLY_PROMPT, payload),
         validate_round,
-        f'第{number}轮原文范围组装',
+        f'assembly_round_{number}',
         max_retries=2,
         build_feedback=rebuild_with_error,
     )
@@ -117,7 +122,7 @@ def _assemble_round(stage: dict, analysis: dict, graph: CodeGraph, number: int) 
 def _write_round(
     candidate_files: dict[str, str], constraints: dict, analysis: dict, round_dir: Path,
 ) -> list[str]:
-    """写入已通过校验的文件及原始公测资源。"""
+    """Write validated test files and copy original public-test resource files."""
     target = Path(round_dir)
     target.mkdir(parents=True, exist_ok=True)
     for name, text in candidate_files.items():
@@ -135,17 +140,17 @@ def _write_round(
 
 
 def _assembly_output(output: Path, analysis: dict) -> Path:
-    """统一校验独立组装与逐批组装的输出目录。"""
+    """Validate output directory for standalone and iterative assembly modes."""
     if not output.is_absolute():
-        raise ValueError('输出目录须为绝对路径')
+        raise ValueError('Output directory must be an absolute path')
     if output.is_symlink():
-        raise FileExistsError('不覆盖已有输出目录：' + str(output))
+        raise FileExistsError('Refusing to overwrite existing output directory: ' + str(output))
     output = output.resolve()
     roots = snapshot_roots(analysis['snapshot'])
     if any(output.is_relative_to(p) or p.is_relative_to(output) for p in roots):
-        raise ValueError('输出目录不能覆盖或位于原测试目录内')
+        raise ValueError('Output directory must not overlap original test directories')
     if output.exists():
-        raise FileExistsError('不覆盖已有输出目录：' + str(output))
+        raise FileExistsError('Refusing to overwrite existing output directory: ' + str(output))
     output.parent.mkdir(parents=True, exist_ok=True)
     return output
 
@@ -155,7 +160,7 @@ def _write_checked_round(
     batches: dict[int, list[dict]], index: int, previous: dict[str, str],
     analysis: dict, graph: CodeGraph, target: Path,
 ) -> list[str]:
-    """单轮查询、组装、校验和写入。"""
+    """Prepare, assemble, validate, and materialize one cumulative round."""
     stage = prepare_round(batches, index, previous, analysis, graph)
     candidate = _assemble_round(stage, analysis, graph, index)
     return _write_round(candidate, stage['constraints'], analysis, target)
@@ -165,7 +170,7 @@ def iter_assembled_tests(
     batches: dict[int | str, list[dict]], analysis: dict, graph: CodeGraph,
     *, output_dir: Path,
 ) -> Iterator[tuple[int, list[str]]]:
-    """只在调用方请求下一轮时生成下一套累计公测。"""
+    """Lazily materialize the next cumulative public-test suite when requested."""
     check_snapshot(analysis['snapshot'])
     batches = finalize_batches(batches, analysis, require_all=True)
     output = _assembly_output(output_dir, analysis)
@@ -186,8 +191,8 @@ def iter_assembled_tests(
                 }
                 staging.rename(round_dir)
         except (ValueError, SyntaxError, GraphError, OSError) as exc:
-            logger.error('第%s轮组装失败：%s', index, exc)
-            exc.add_note(f'第 {index} 轮累计公测组装失败')
+            logger.error('Assembly round %s failed: %s', index, exc)
+            exc.add_note(f'Cumulative public-test assembly failed for round {index}')
             raise
         yield index, [str(round_dir / Path(path).relative_to(staging)) for path in paths]
 
@@ -196,7 +201,7 @@ def assemble_tests(
     batches: dict[int | str, list[dict]], analysis: dict, graph: CodeGraph,
     *, output_dir: str | Path | None = None,
 ) -> dict[int, list[str]]:
-    """独立组装接口在全部轮次验收后统一发布。"""
+    """Standalone assembly entry point that publishes only after all rounds pass."""
     output = (
         Path(output_dir) if output_dir is not None
         else Path(tempfile.gettempdir()) / ('localization-rounds-' + os.urandom(8).hex())

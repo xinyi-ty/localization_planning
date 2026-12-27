@@ -1,11 +1,11 @@
-"""增量翻译文件工具：封装新建（create_file）与局部替换/追加（edit_file）及其路径/匹配校验。"""
+"""Sandboxed create_file and search/replace edit_file helpers for incremental translation."""
 from pathlib import Path, PurePosixPath
 import re
 
 from localization.llm import ReplyFormatError
 
 
-# 输出范围与对应的测试构建配置一致。Python 模块可以位于根目录或包目录。
+# Allowed production source layouts matching build configurations. Python modules may live at root or in packages.
 SOURCE_LAYOUTS = {
     "Python": {".": {".py"}},
     "Java": {"src/main/java": {".java"}},
@@ -20,7 +20,7 @@ _FENCE_RE = re.compile(r"```[^\r\n]*\r?\n.*?\r?\n[ \t]*```", re.DOTALL)
 
 
 def iter_business_files(root: Path, language: str) -> list[Path]:
-    """按语言业务布局扫描 root 下的源码文件，跳过只读测试目录、隐藏目录及索引。"""
+    """Scan business source files under root, excluding read-only test dirs, hidden dirs, and indexes."""
     skip_dirs = READONLY_DIRS | {".git", ".codegraph"}
     found: set[Path] = set()
     for root_name, suffixes in SOURCE_LAYOUTS[language].items():
@@ -38,44 +38,47 @@ def iter_business_files(root: Path, language: str) -> list[Path]:
 
 
 def _validate_source_path(name: str, project: Path, language: str) -> Path:
-    """校验目标源码路径格式、语言布局与沙箱边界。"""
+    """Validate path format, language layout rules, and sandbox containment."""
     if not isinstance(name, str) or not name:
-        raise ReplyFormatError(f"业务源码路径须为非空字符串：{name!r}")
+        raise ReplyFormatError(f"Business source path must be a non-empty string: {name!r}")
     path = PurePosixPath(name)
     if (path.is_absolute() or path.as_posix() != name
             or any(part.startswith(".") for part in path.parts)
             or any(char in name for char in "\\:\0")):
-        raise ValueError(f"业务源码路径不符合 {language} 工程布局：{name!r}")
+        raise ValueError(f"Business source path violates {language} project layout: {name!r}")
     if path.parts[0] in READONLY_DIRS:
         raise ReplyFormatError(
-            f"禁止创建或修改只读测试目录 {sorted(READONLY_DIRS)} 下的文件，请仅输出 {language} 业务源码：{name!r}"
+            f"Creating or editing files under read-only test directories {sorted(READONLY_DIRS)} "
+            f"is forbidden; output only {language} business source files: {name!r}"
         )
     if not any(path.is_relative_to(root) and path.suffix in suffixes
                for root, suffixes in SOURCE_LAYOUTS[language].items()):
-        layout_desc = "；".join(
-            f"{root} 下仅允许 {sorted(suffixes)}"
+        layout_desc = "; ".join(
+            f"{root}: {sorted(suffixes)}"
             for root, suffixes in sorted(SOURCE_LAYOUTS[language].items())
         )
         raise ReplyFormatError(
-            f"业务源码路径不符合 {language} 工程布局（{layout_desc}；禁止创建或修改 CMakeLists.txt、pom.xml、Cargo.toml、.csproj 等构建、脚本或测试文件）：{name!r}"
+            f"Business source path violates {language} production layout ({layout_desc}; "
+            "do not create or edit build, script, or test files such as CMakeLists.txt, "
+            f"pom.xml, Cargo.toml, or .csproj): {name!r}"
         )
     target = project / path
     if (not target.resolve().is_relative_to(project)
             or target.is_symlink()
             or any(parent.is_file() for parent in target.parents if parent != project)):
-        raise ValueError(f"业务源码路径与现有工程或本批写入范围冲突：{name!r}")
+        raise ValueError(f"Business source path conflicts with existing project or batch outputs: {name!r}")
     return target
 
 
 def _check_source_text(name: str, source: object, language: str) -> str:
-    """校验源码为合法字符串、无整段 Markdown 围栏且非空（Python __init__.py 除外）。"""
+    """Ensure source is a string without surrounding Markdown fences and non-empty (except __init__.py)."""
     if not isinstance(source, str):
-        raise ReplyFormatError(f"业务源码须为字符串：{name!r}")
+        raise ReplyFormatError(f"Business source must be a string: {name!r}")
     if _FENCE_RE.fullmatch(source.strip()):
-        raise ReplyFormatError(f"业务源码含 Markdown 围栏：{name!r}")
+        raise ReplyFormatError(f"Business source must not contain Markdown code fences: {name!r}")
     empty_package = language == "Python" and PurePosixPath(name).name == "__init__.py"
     if not source.strip() and not empty_package:
-        raise ReplyFormatError(f"业务源码为空：{name!r}")
+        raise ReplyFormatError(f"Business source is empty: {name!r}")
     return source
 
 
@@ -87,20 +90,20 @@ def create_file(
     language: str,
     existing_paths: set[str],
 ) -> tuple[Path, bytes]:
-    """创建尚不存在的新目标源码文件；已存在或与只读文件冲突时显式报错。"""
+    """Create a new target business source file; reject existing or conflicting paths."""
     target = _validate_source_path(name, project, language)
     if name in existing_paths:
-        raise ReplyFormatError(f"文件已存在，请使用 edits 修改而不是 create_files：{name!r}")
+        raise ReplyFormatError(f"File already exists; use edits instead of create_files: {name!r}")
     if target.exists():
-        raise ValueError(f"业务源码路径与现有工程或本批写入范围冲突：{name!r}")
+        raise ValueError(f"Business source path conflicts with existing project or batch outputs: {name!r}")
     text = _check_source_text(name, source, language)
     return target, text.encode("utf-8")
 
 
 def _apply_single_edit(name: str, content: str, search: str, replace: str) -> str:
-    """对单文件应用一次 search/replace：精确匹配优先，未命中时尝试唯一行尾空白宽容匹配。"""
+    """Apply one search/replace edit: exact match first, then unique trailing-whitespace fallback."""
     if not isinstance(search, str) or not search or not isinstance(replace, str):
-        raise ReplyFormatError(f"文件 {name!r} 的 edit 须提供非空 search 与字符串 replace")
+        raise ReplyFormatError(f"Edit for {name!r} must provide a non-empty search string and a replace string")
     count = content.count(search)
     if count == 1:
         return content.replace(search, replace, 1)
@@ -108,13 +111,14 @@ def _apply_single_edit(name: str, content: str, search: str, replace: str) -> st
         hit_lines = []
         start = 0
         while (pos := content.find(search, start)) != -1:
-            hit_lines.append(f"第 {content.count(chr(10), 0, pos) + 1} 行")
+            hit_lines.append(str(content.count(chr(10), 0, pos) + 1))
             start = pos + len(search)
         raise ReplyFormatError(
-            f"文件 {name!r} 中 search 片段命中 {count} 处（{'、'.join(hit_lines)}），请补充更多上下文行以唯一匹配"
+            f"search snippet in {name!r} matched {count} times (lines {', '.join(hit_lines)}); "
+            "include more surrounding lines for a unique match"
         )
 
-    # 行尾空白宽容回退：统一换行符后按行比较 rstrip() 连续切片。
+    # Trailing-whitespace-tolerant fallback: normalize newlines and compare rstrip()-ed slices.
     newline = "\r\n" if "\r\n" in content and "\n" not in content.replace("\r\n", "") else "\n"
     content_lines = content.replace("\r\n", "\n").split("\n")
     search_lines = search.replace("\r\n", "\n").split("\n")
@@ -129,11 +133,14 @@ def _apply_single_edit(name: str, content: str, search: str, replace: str) -> st
         merged = content_lines[:idx] + replace_lines + content_lines[idx + width:]
         return newline.join(merged)
     if len(hits) > 1:
-        hit_lines = "、".join(f"第 {idx + 1} 行" for idx in hits)
+        hit_lines = ", ".join(str(idx + 1) for idx in hits)
         raise ReplyFormatError(
-            f"文件 {name!r} 中 search 片段命中 {len(hits)} 处（{hit_lines}），请补充更多上下文行以唯一匹配"
+            f"search snippet in {name!r} matched {len(hits)} times (lines {hit_lines}); "
+            "include more surrounding lines for a unique match"
         )
-    raise ReplyFormatError(f"文件 {name!r} 中未找到匹配的 search 片段，请从 target_files 原文逐字复制 2~3 行上下文")
+    raise ReplyFormatError(
+        f"No matching search snippet found in {name!r}; copy 2-3 verbatim lines of context from target_files"
+    )
 
 
 def edit_file(
@@ -144,14 +151,14 @@ def edit_file(
     language: str,
     target_files: dict[str, str],
 ) -> tuple[Path, bytes]:
-    """在已有目标业务文件上按顺序执行多段局部替换或追加。"""
+    """Apply an ordered sequence of search/replace edits to an existing business file."""
     target = _validate_source_path(name, project, language)
     if name not in target_files:
         if target.exists():
-            raise ValueError(f"业务源码路径与现有工程或本批写入范围冲突：{name!r}")
-        raise ReplyFormatError(f"文件尚未存在，请使用 create_files 新建而不是 edits：{name!r}")
+            raise ValueError(f"Business source path conflicts with existing project or batch outputs: {name!r}")
+        raise ReplyFormatError(f"File does not exist yet; use create_files instead of edits: {name!r}")
     if not target.is_file():
-        raise ValueError(f"业务源码路径与现有工程或本批写入范围冲突：{name!r}")
+        raise ValueError(f"Business source path conflicts with existing project or batch outputs: {name!r}")
     current = target_files[name]
     for item in edits:
         current = _apply_single_edit(name, current, item["search"], item["replace"])

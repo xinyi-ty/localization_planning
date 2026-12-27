@@ -1,4 +1,4 @@
-"""候选映射的数据链路、分块归并和快照检查。真实模型另做本机检查。"""
+"""Candidate mapping dataflow, chunked retrieval, and snapshot checks."""
 import torch
 import pytest
 from types import SimpleNamespace
@@ -119,9 +119,9 @@ def test_mapping_rejects_unknown_cases_and_detects_source_changes(tmp_path):
                               ' @Test void checksAdd() { assert new App().add(1, 2) == 3; }\n}\n',
     })
     plan = service.plan_tests('Java_to_Python', 'sample')
-    with pytest.raises(ValueError, match='无法在当前公测中定位'):
+    with pytest.raises(ValueError, match='unknown public test cases'):
         service.map_tests('sample', {1: [{'name': 'missing', 'filePath': 'public_tests/test_app.py', 'startLine': 1}]})
-    with pytest.raises(ValueError, match='重复'):
+    with pytest.raises(ValueError, match='duplicate'):
         service.map_tests('sample', {1: plan[1], 2: plan[1]})
 
 
@@ -220,7 +220,7 @@ def test_map_tests_filters_empty_source_tests_and_supplements_by_symbol_name(tmp
     assert [item['name'] for item in mapped[1]] == ['_make_code']
 
 
-@pytest.mark.xfail(strict=True, reason='等待上游 codegraph_api 修复问题 4：getCallees().references 补齐跨文件导入的非函数符号引用')
+@pytest.mark.xfail(strict=True, reason='Blocked on upstream codegraph_api issue 4: getCallees().references omits cross-file non-function symbol imports')
 def test_map_tests_and_extract_source_support_non_function_symbol_entries(tmp_path, monkeypatch):
     service, _ = locator(tmp_path, source='Python', target='Rust', public={
         'tests/public_tests/test_meta.rs': '#[test]\nfn test_version() {\n    assert!(!VERSION.is_empty());\n    let _ = CustomError;\n}\n',

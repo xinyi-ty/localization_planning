@@ -1,4 +1,4 @@
-"""四项功能共用引用、快照、批次和分析结果的回归检查。"""
+"""Regression checks for shared references, snapshots, batches, and analysis outputs."""
 from collections import Counter
 from pathlib import Path
 
@@ -90,9 +90,9 @@ def test_mapping_preserves_batches_and_unsafe_assembly_reports_failure(tmp_path)
     assert list(mapped) == [1, 2]
     first_batch = {1: batches[1]}
     assert service.map_tests('sample', first_batch) == {1: mapped[1]}
-    with pytest.raises(ValueError, match='批次遗漏'):
+    with pytest.raises(ValueError, match='omits one or more public test cases'):
         service.assemble_tests(first_batch, repo/'target_project/public_tests', output_dir=tmp_path/'rounds')
-    with pytest.raises(ValueError, match='后批用例'):
+    with pytest.raises(ValueError, match='future-batch test'):
         service.assemble_tests(batches, repo/'target_project/public_tests', output_dir=tmp_path/'rounds')
     assert not (tmp_path/'rounds').exists()
 
@@ -142,7 +142,7 @@ def test_generated_validation_keeps_case_scope_when_lines_change(tmp_path):
     assembly._validate_files(shifted, stage['constraints'], analysis, service.graph)
     swapped = code.replace('assert 1 == 1', 'TEMP').replace('assert 2 == 2', 'assert 1 == 1').replace('TEMP', 'assert 2 == 2')
     assert Counter(code.splitlines()) == Counter(swapped.splitlines())
-    with pytest.raises(ValueError, match='遗漏或重复'):
+    with pytest.raises(ValueError, match='missing, modified, future, or duplicate tests'):
         assembly._validate_files({'public_tests/Tests.java': swapped}, stage['constraints'], analysis, service.graph)
 
 

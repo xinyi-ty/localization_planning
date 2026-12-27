@@ -1,4 +1,4 @@
-"""测试映射编排主入口：组装目标测试上下文、协调检索与核验组件。"""
+"""Test-mapping orchestration: context assembly, hybrid retrieval, and two-stage review."""
 from collections import Counter
 from collections.abc import Callable
 from functools import cache
@@ -15,7 +15,7 @@ from .mapping_retrieval import (
     _business_symbol_tokens, _extract_symbol_tokens, _query_symbols,
     _rank_with_symbol_bonus,
 )
-from .mapping_review import verify_candidates, verify_source_tests
+from .mapping_review import _case_label, verify_candidates, verify_source_tests
 from .mapping_sources import is_test_file, source_business_calls, source_tests
 from .public_test_analysis import (
     reference_identity, required_units, test_label, unit_evidence, unit_identity,
@@ -29,8 +29,12 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _key_labels(keys: list[dict]) -> list[str]:
+    return [_case_label(key) for key in keys]
+
+
 def test_context(analysis: dict, case: dict, graph: CodeGraph) -> str:
-    """复用共享分析中的调用证据，收集用例与可确认的辅助代码。"""
+    """Assemble target test source, reachable helpers, file context, and call evidence."""
     units = {unit_identity(unit): unit for unit in analysis['units']}
     selected = required_units(analysis, [case['case']], graph)
     file = case['case']['filePath']
@@ -38,7 +42,7 @@ def test_context(analysis: dict, case: dict, graph: CodeGraph) -> str:
     for identity in sorted(selected - {unit_identity(case['unit'])}):
         unit = units[identity]
         sections.append(f"Supporting code ({unit['filePath']}):\n{unit['source']}")
-    # 文件中未被索引为函数的部分包含导入、类声明、参数数据和初始化上下文。
+    # Lines outside indexed function units carry imports, class headers, constants, and setup.
     lines = analysis['files'][file]['source'].splitlines(keepends=True)
     occupied = {line for unit in analysis['units'] if unit['filePath'] == file
                 for line in range(unit['startLine'], unit['endLine'] + 1)}
@@ -49,6 +53,7 @@ def test_context(analysis: dict, case: dict, graph: CodeGraph) -> str:
     if evidence:
         sections.append('Resolved type and decorator references:\n' + json.dumps(evidence, ensure_ascii=False))
     return '\n\n'.join(sections)
+
 
 def _map_case(
     batch_no: int,
@@ -63,7 +68,9 @@ def _map_case(
     source_language: str,
     target_language: str,
 ) -> list[dict]:
-    """优先经原测试调用链定位业务入口；无原测试、测试未命中或候选全被拒时启用业务函数直召回。"""
+    """Locate business entries via source tests first; fall back to direct business retrieval."""
+    label = _case_label(ref)
+
     def direct_business(
         reason: str, excluded: set[IndexIdentity] | frozenset[IndexIdentity] = frozenset(),
     ) -> list[dict]:
@@ -75,8 +82,8 @@ def _map_case(
         ]
         if not candidates:
             return []
-        logger.warning('%s，启用业务函数直召回 batch=%s case=%s candidates=%s',
-                       reason, batch_no, ref, candidates)
+        logger.warning('%s; falling back to direct business retrieval batch=%s case=%s candidates=%s',
+                       reason, batch_no, label, _key_labels(candidates))
         return verify_candidates(ref, context, candidates, records, source_language, target_language, [])
 
     shortlist = rank_tests(vectors, query_symbols, SOURCE_TEST_LIMIT)
@@ -84,10 +91,11 @@ def _map_case(
     entry_sets = [{index_identity(r['key']) for r in items} for items, _ in results]
     if not any(entry_sets):
         if shortlist:
-            logger.warning('原语言测试未定位到候选业务函数 case=%s source_tests=%s', ref, shortlist)
-        return direct_business('原语言测试无业务调用边')
+            logger.warning('Source tests yielded no business candidates case=%s source_tests=%s',
+                           label, _key_labels(shortlist))
+        return direct_business('Source tests had no business call edges')
 
-    # 候选测试导向不同业务入口时，再调用模型复核测试匹配结果。
+    # Ask the LLM to disambiguate when shortlisted source tests point to different business entries.
     matches = shortlist[:1]
     if any(keys != entry_sets[0] for keys in entry_sets[1:]):
         matches = verify_source_tests(ref, context, shortlist, results, records,
@@ -98,20 +106,22 @@ def _map_case(
         keys.update(index_identity(row['key']) for row in entries)
         evidence.extend(relations)
     if not keys:
-        logger.warning('选中的原语言测试没有业务候选 case=%s source_tests=%s', ref, matches)
-        return direct_business('选中的原语言测试没有业务候选')
+        logger.warning('Selected source tests yielded no business candidates case=%s source_tests=%s',
+                       label, _key_labels(matches))
+        return direct_business('Selected source tests had no business candidates')
     candidates = [records[key]['key'] for key in sorted(keys)]
-    logger.info('映射候选 batch=%s case=%s source_tests=%s candidates=%s', batch_no, ref, matches, candidates)
+    logger.info('Mapping candidates batch=%s case=%s source_tests=%s candidates=%s',
+                batch_no, label, _key_labels(matches), _key_labels(candidates))
     verified = verify_candidates(ref, context, candidates, records, source_language, target_language, evidence)
     if verified:
         return verified
-    return direct_business('原语言测试候选均未通过核验', excluded=keys)
+    return direct_business('All candidates from source tests were rejected', excluded=keys)
 
 
 def map_tests(
     service: "Localization", project: dict, batches: dict[int | str, list[dict]],
 ) -> dict[int, list[dict]]:
-    """匹配原语言测试，沿调用链召回业务函数，再按目标测试核验。"""
+    """Match target tests to source tests, traverse calls to business symbols, and verify via LLM."""
     analysis = service._test_analysis(project)
     batches = finalize_batches(batches, analysis)
     refs = [ref for cases in batches.values() for ref in cases]
@@ -130,10 +140,10 @@ def map_tests(
         and not record['node'].get('isAbstract')
     ]
     if not originals and not business_pool:
-        logger.warning('映射未识别到原语言测试 root=%s', inventory['root'])
+        logger.warning('No source tests or business functions indexed root=%s', inventory['root'])
         return {batch_no: [] for batch_no in batches}
     if not originals:
-        logger.warning('映射未识别到原语言测试，启用业务函数直召回 root=%s', inventory['root'])
+        logger.warning('No source tests detected; using direct business retrieval root=%s', inventory['root'])
     root = Path(inventory['root'])
 
     @cache
@@ -142,7 +152,7 @@ def map_tests(
             records[key], service.graph, root, service.source, records, test_files,
         )
 
-    # 存在有业务入口的原测试时过滤空候选，避免挤占向量召回名额。
+    # Filter out source tests with no business entries so they do not crowd retrieval slots.
     with_entries = [record for record in originals if business_functions(index_identity(record['key']))[0]]
     usable = with_entries or originals
 
@@ -195,7 +205,7 @@ def map_tests(
         unique_keys = {}
         for key in selected.values():
             if public_counts[symbol_identity(key)] > 1:
-                raise ValueError(f'业务入口的三元定位键无法区分同名节点：{symbol_key(key)}')
+                raise ValueError(f'Ambiguous 3-tuple key for business entry: {symbol_key(key)}')
             unique_keys.setdefault(symbol_identity(key), symbol_key(key))
         mapped[batch_no] = list(unique_keys.values())
     return mapped

@@ -1,4 +1,4 @@
-"""读取本批原文、请求翻译/修正并写入通过校验的业务源码。"""
+"""Build batch translation/repair prompts, dispatch LLM calls, and write validated outputs."""
 import json
 from pathlib import Path
 from urllib.error import HTTPError
@@ -20,7 +20,7 @@ def _batch_context(
     previous: PublishedTranslation,
     target_dependencies: list[dict],
 ) -> tuple[dict, list[dict], dict[str, str]]:
-    """组装翻译与修正共用的请求上下文、待实现入口与已交付文件原文。"""
+    """Assemble shared request context, pending entries, and previously published files."""
     source_language = batch["source_language"]
     target_language = batch["target_language"]
     case_paths = {row["filePath"] for row in batch["new_cases"]}
@@ -60,14 +60,15 @@ def _request_files(
     target_files: dict[str, str],
     logs: Path,
     prefix: str,
+    stage: str,
 ) -> dict:
-    """请求模型、按统一反馈机制重试并写入通过校验的业务源码。"""
+    """Call the model with unified feedback retries and write validated business files."""
     attempt = 0
 
     def send(request_messages: list[dict[str, str]]) -> dict:
         nonlocal attempt
         attempt += 1
-        # 首份请求与各次格式反馈各有独立日志，避免互相覆盖。
+        # Store initial and retry request/response pairs under distinct filenames.
         if prefix == "translation":
             name = "translation" if attempt == 1 else ("translation_repair" if attempt == 2 else f"translation_repair_{attempt}")
         else:
@@ -77,12 +78,12 @@ def _request_files(
         try:
             response = _call_model(request_messages)
         except OSError as exc:
-            exc.add_note(f"翻译请求规模 {len(request)} 字节，完整请求见 {name}_request.json")
+            exc.add_note(f"Translation request size {len(request)} bytes; see {name}_request.json")
             if isinstance(exc, HTTPError):
                 try:
                     (logs / f"{name}_response.txt").write_bytes(exc.read())
                 except OSError as log_error:
-                    exc.add_note(f"无法保存模型错误响应：{log_error}")
+                    exc.add_note(f"Failed to save model error response: {log_error}")
             raise
         (logs / f"{name}_response.json").write_text(
             json.dumps(response, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -93,7 +94,7 @@ def _request_files(
             response, project, target_language, entries, target_files,
         )
 
-    (files, implemented), _ = request_with_feedback(messages, validate, "翻译", max_retries=2, send=send)
+    (files, implemented), _ = request_with_feedback(messages, validate, stage, max_retries=2, send=send)
     for path, raw in files.items():
         path.parent.mkdir(parents=True, exist_ok=True)
         mode = "wb" if path.relative_to(project).as_posix() in target_files else "xb"
@@ -112,13 +113,13 @@ def translate_batch(
     previous: PublishedTranslation,
     target_dependencies: list[dict],
 ) -> dict:
-    """按批次独立翻译，只允许续写已向模型提供原文的业务文件。"""
+    """Translate a single batch, restricting edits to files already provided in target_files."""
     context, entries, target_files = _batch_context(
         batch, project, test_paths, previous, target_dependencies)
     messages = build_translation_messages(context, build_files)
     return _request_files(
         messages, project, batch["target_language"], entries,
-        target_files, logs, "translation",
+        target_files, logs, "translation", "translation",
     )
 
 
@@ -133,20 +134,20 @@ def translate_repair(
     diagnostics: list[str],
     round_number: int,
 ) -> dict:
-    """把编译或运行期契约诊断交回模型，只修正诊断指出的问题。"""
+    """Send compile or runtime contract diagnostics back to the model for targeted fixes."""
     context, entries, _ = _batch_context(
         batch, project, test_paths, previous, target_dependencies)
-    # 本批产物尚未发布，previous.files 不含它们；修正范围是候选工程里已写出的全部业务源码。
+    # Current batch outputs are not yet published, so repair edits across all files in candidate.
     produced = {
         rel.as_posix(): SourceText((project / rel).read_bytes(), batch["target_language"] == "Python").text
         for rel in iter_business_files(project, batch["target_language"])
     }
     if not produced:
-        raise ValueError("编译修正前未找到任何业务源码")
+        raise ValueError("No business source files found before repair")
     context["existing_paths"] = sorted(produced)
     context["target_files"] = produced
     messages = build_repair_messages(context, build_files, diagnostics)
     return _request_files(
         messages, project, batch["target_language"], entries,
-        produced, logs, f"translation_repair_{round_number:03d}",
+        produced, logs, f"translation_repair_{round_number:03d}", "repair",
     )

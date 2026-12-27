@@ -1,4 +1,4 @@
-"""验证全批编排、续写、失败边界和目标依赖定位。"""
+"""Integration tests for batch orchestration, incremental edits, failures, and target deps."""
 
 import json
 from pathlib import Path
@@ -23,7 +23,7 @@ def _make_harbor_demo(
     build_file: tuple[str, str] | None = ("pytest.ini", "[pytest]\npythonpath = . src\n"),
     extra_files: dict[str, str] | None = None,
 ) -> tuple[Path, Path]:
-    """构造最小合法 Harbor 任务目录，返回 (source_dir, target_dir)。"""
+    """Create a minimal valid Harbor task directory and return (source_dir, target_dir)."""
     repo.mkdir(parents=True, exist_ok=True)
     (repo / "task.toml").write_text(
         'version = "1.0"\n\n[metadata]\n'
@@ -101,7 +101,7 @@ def test_publish_batches_only_after_cumulative_tests(tmp_path, monkeypatch, fail
 
     def mapped(repo_name, batches):
         number, _ = next(iter(batches.items()))
-        # 被推迟批次的用例必须在后续批次一并重新映射。
+        # Deferred cases must be remapped together with subsequent batches.
         expected = cases[number]
         if failure == "empty_first" and number == 2:
             expected = [*cases[1], *cases[2]]
@@ -293,7 +293,7 @@ def test_report_rejects_missing_cumulative_case(tmp_path, monkeypatch):
         )
 
     monkeypatch.setattr(validation.subprocess, "run", incomplete_report)
-    with pytest.raises(RuntimeError, match=r"缺少 .*test_add"):
+    with pytest.raises(RuntimeError, match=r"missing=.*test_add"):
         validation.run_target_tests("Python", cases, tmp_path, tmp_path, tmp_path, graph, base_image="repo-trans-base-python:latest")
 
 
@@ -304,7 +304,7 @@ def test_expected_tests_and_reports_cover_all_five_languages(tmp_path, monkeypat
 
     graph = CodeGraph({"base_url": "http://127.0.0.1:3000", "timeout_seconds": 30})
 
-    # 1. Java: 多段包名顶层类 + @Nested 内部类 + Surefire XML
+    # 1. Java: multi-segment package top-level class + @Nested class + Surefire XML
     java_dir = tmp_path / "java/target_project/src/test/java/com/example/public_tests"
     java_dir.mkdir(parents=True)
     (java_dir / "OuterTest.java").write_text(
@@ -323,7 +323,7 @@ def test_expected_tests_and_reports_cover_all_five_languages(tmp_path, monkeypat
         ("com.example.public_tests.OuterTest$Inner", "checks"): 1,
     })
 
-    # 2. C#: 嵌套类 + 辅助类干扰 + TRX '+' 归一化
+    # 2. C#: nested class + helper noise + TRX '+' normalization
     cs_dir = tmp_path / "cs/public_tests"
     cs_dir.mkdir(parents=True)
     (cs_dir / "SampleTest.cs").write_text(
@@ -353,7 +353,7 @@ def test_expected_tests_and_reports_cover_all_five_languages(tmp_path, monkeypat
     )
     assert Counter(k for k, ok in validation.xml_results("C#", [trx], tmp_path) if ok) == cs_expected
 
-    # 3. Python: 同文件多类同名 + 嵌套类 + 参数化多实例
+    # 3. Python: multiple classes sharing method names + nested class + parameterization
     py_dir = tmp_path / "py/public_tests"
     py_dir.mkdir(parents=True)
     (py_dir / "test_dup.py").write_text(
@@ -387,7 +387,7 @@ def test_expected_tests_and_reports_cover_all_five_languages(tmp_path, monkeypat
     )
     assert {k for k, ok in validation.xml_results("Python", [py_xml], tmp_path) if ok} == set(py_expected)
 
-    # 4. Rust: should_panic 与同文件子模块同名测试的 --list + 日志核验
+    # 4. Rust: should_panic and same-named submodule tests verified via --list + log
     rs_cases = [
         {"filePath": "tests/public_tests/a.rs", "name": "works", "startLine": 1},
         {"filePath": "tests/public_tests/a.rs", "name": "works", "startLine": 4},
@@ -501,7 +501,7 @@ def test_run_target_tests_accepts_parameterized_instances_and_rejects_partial_fa
 
     graph = CodeGraph({"base_url": "http://127.0.0.1:3000", "timeout_seconds": 30})
 
-    # 1. Java @ParameterizedTest 多组参数实例全部通过时应放行，任一实例失败时应拦截。
+    # 1. Java @ParameterizedTest passes when all instances pass and fails if any fails.
     java_root = tmp_path / "java_repo"
     java_test = java_root / "public_tests/MathPublicTest.java"
     java_test.parent.mkdir(parents=True)
@@ -542,10 +542,10 @@ def test_run_target_tests_accepts_parameterized_instances_and_rejects_partial_fa
         )
 
     monkeypatch.setattr(validation.subprocess, "run", fake_java_partial_fail)
-    with pytest.raises(RuntimeError, match=r"失败或跳过 .*checkEven"):
+    with pytest.raises(RuntimeError, match=r"failed_or_skipped=.*checkEven"):
         validation.run_target_tests("Java", java_cases, java_root, java_root, java_logs, graph, base_image="repo-trans-base-java:latest")
 
-    # 2. C++ TEST_P 展开多条 /0、/1 实例时应通过。
+    # 2. C++ TEST_P expanding to /0 and /1 instances should pass.
     cpp_root = tmp_path / "cpp_repo"
     cpp_test = cpp_root / "public_tests/test_param.cpp"
     cpp_test.parent.mkdir(parents=True)
@@ -653,7 +653,7 @@ def test_middle_empty_batch_defers_when_reuse_previous_fails(tmp_path, monkeypat
 
 
 def test_deferred_cases_are_remapped_and_sliced_with_the_next_batch(tmp_path, monkeypatch):
-    """被推迟批次的用例必须在后续批次一并映射和切片，否则累计公测缺少符号。"""
+    """Deferred cases must be mapped and sliced together with subsequent batches."""
     dataset = tmp_path / "dataset"
     source, target_root = _make_harbor_demo(dataset / "Java_to_Python/demo")
     original = target_root / "public_tests"
@@ -685,7 +685,7 @@ def test_deferred_cases_are_remapped_and_sliced_with_the_next_batch(tmp_path, mo
     def fake_map(repo, batch):
         number, refs = next(iter(batch.items()))
         mapped_calls.append((number, [ref["name"] for ref in refs]))
-        # 第 1 批映射为空被推迟，第 2 批把被推迟的用例一并映射。
+        # Batch 1 mapping is empty and deferred; batch 2 remaps the deferred case too.
         return {number: [] if number == 1 else [keys[1], keys[2]]}
 
     api.map_tests.side_effect = fake_map
@@ -722,9 +722,9 @@ def test_deferred_cases_are_remapped_and_sliced_with_the_next_batch(tmp_path, mo
 
     assert summary["status"] == "passed"
     assert summary["batches"] == {1: "deferred", 2: "passed"}
-    # 第 2 批映射必须覆盖被推迟的第 1 批用例。
+    # Batch 2 mapping must include the deferred batch 1 case.
     assert mapped_calls == [(1, ["test_add"]), (2, ["test_add", "test_mul"])]
-    # 被推迟用例的源函数与本批用例一起进入切片和翻译。
+    # Deferred source entries flow into slicing and translation alongside batch 2.
     assert api.extract_source.call_args.args[1] == [keys[1], keys[2]]
     assert contexts[0]["new_cases"] == [cases[0], cases[1]]
     assert contexts[0]["source_entries"] == [keys[1], keys[2]]
@@ -733,7 +733,7 @@ def test_deferred_cases_are_remapped_and_sliced_with_the_next_batch(tmp_path, mo
 
 
 def _single_batch_fixture(tmp_path):
-    """构造单批 Java→Python 仓库，返回运行配置与待实现入口键。"""
+    """Create a single-batch Java-to-Python repository fixture."""
     dataset = tmp_path / "dataset"
     source, target_root = _make_harbor_demo(dataset / "Java_to_Python/demo")
     original = target_root / "public_tests"
@@ -768,7 +768,7 @@ def _single_batch_fixture(tmp_path):
 
 
 def test_compile_diagnostics_are_fed_back_until_the_probe_passes(tmp_path, monkeypatch):
-    """编译探测失败时回灌诊断，修正后通过才进入累计公测。"""
+    """Feed compile-probe diagnostics back to repair before running cumulative public tests."""
     settings, api, key = _single_batch_fixture(tmp_path)
     monkeypatch.setattr(main, "Localization", lambda cfg, **_: api)
     monkeypatch.setattr(main, "find_target_dependencies", lambda *args, **kwargs: [])
@@ -778,7 +778,7 @@ def test_compile_diagnostics_are_fed_back_until_the_probe_passes(tmp_path, monke
 
     def fake_probe(language, cases, project, logs, *, base_image):
         probes.append(language)
-        # 第一次探测失败，修正后通过。
+        # First probe fails; passes after repair.
         return ["src/calc.py:3:1: error: 'add' was not declared"] if len(probes) == 1 else []
 
     monkeypatch.setattr(main, "probe_compilation", fake_probe)
@@ -808,14 +808,14 @@ def test_compile_diagnostics_are_fed_back_until_the_probe_passes(tmp_path, monke
     assert len(probes) == 2
     assert len(repairs) == 1 and "src/calc.py:3:1: error: 'add' was not declared" in repairs[0]
     assert "diagnostics" not in json.loads(requests[1][1]["content"])
-    # 修正请求须带上本批已写出的业务源码，供模型在此基础上修改。
+    # Repair requests must include business source files already written in this batch.
     repair_payload = json.loads(requests[1][1]["content"])
     assert repair_payload["target_files"] == {"calc.py": "def add(a, b): return a + b\n"}
     assert "previous_attempt_files" not in repair_payload
 
 
 def test_probe_failure_within_budget_stops_after_max_rounds(tmp_path, monkeypatch):
-    """修正次数用尽仍无法编译时不再回灌，交给累计公测按原流程报告失败。"""
+    """Stop repairing once MAX_REPAIR_ROUNDS is exhausted and let public tests report failure."""
     settings, api, key = _single_batch_fixture(tmp_path)
     monkeypatch.setattr(main, "Localization", lambda cfg, **_: api)
     monkeypatch.setattr(main, "find_target_dependencies", lambda *args, **kwargs: [])
@@ -841,12 +841,12 @@ def test_probe_failure_within_budget_stops_after_max_rounds(tmp_path, monkeypatc
 
     summary = main.run_repository(settings)
     assert summary["status"] == "passed"
-    # 两轮修正后仍失败时再探测一次确认，随后不再回灌。
+    # Probe once more after exhausting repair rounds, then stop retrying.
     assert len(probes) == main.MAX_REPAIR_ROUNDS + 1
 
 
 def test_runtime_contract_error_is_repaired_but_assertion_failure_is_not(tmp_path, monkeypatch):
-    """运行期契约错误回灌修正，断言失败按原流程失败。"""
+    """Repair runtime contract failures; fail immediately on plain assertion failures."""
     settings, api, key = _single_batch_fixture(tmp_path)
     monkeypatch.setattr(main, "Localization", lambda cfg, **_: api)
     monkeypatch.setattr(main, "find_target_dependencies", lambda *args, **kwargs: [])
@@ -858,7 +858,7 @@ def test_runtime_contract_error_is_repaired_but_assertion_failure_is_not(tmp_pat
     def fake_tests(language, cum_cases, *args, **kwargs):
         attempts.append(len(cum_cases))
         if len(attempts) == 1:
-            failure = RuntimeError("容器公测命令失败，退出码 1")
+            failure = RuntimeError("Container public tests failed with exit code 1")
             failure.repair_diagnostics = ["E   AttributeError: 'Calc' object has no attribute 'add'"]
             raise failure
         return {"passed_cases": [("public_tests/test_calc.py", "test_add")], "passed_instances": 1}
@@ -876,20 +876,20 @@ def test_runtime_contract_error_is_repaired_but_assertion_failure_is_not(tmp_pat
     assert main.run_repository(settings)["status"] == "passed"
     assert len(attempts) == 2
 
-    # 断言失败不带契约诊断，必须直接失败而不回灌。
+    # Assertion failures without repair_diagnostics must abort without repairing.
     settings2, api2, _ = _single_batch_fixture(tmp_path / "second")
     monkeypatch.setattr(main, "Localization", lambda cfg, **_: api2)
 
     def failing_tests(language, cum_cases, *args, **kwargs):
-        raise RuntimeError("公测报告未通过：缺少 []，额外 []，失败或跳过 [('x', 'y')]")
+        raise RuntimeError("Public test report failed: missing=[], extra=[], failed_or_skipped=[('x', 'y')]")
 
     monkeypatch.setattr(main, "run_target_tests", failing_tests)
-    with pytest.raises(RuntimeError, match="公测报告未通过"):
+    with pytest.raises(RuntimeError, match="Public test report failed"):
         main.run_repository(settings2)
 
 
 def test_extract_diagnostics_keeps_contract_lines_and_drops_tool_noise(tmp_path):
-    """诊断抽取保留符号与位置，去掉构建工具自身的失败汇总行。"""
+    """Keep symbol and location lines while dropping build-tool failure summaries."""
     log = tmp_path / "tests.log"
     log.write_text(
         "[ERROR] COMPILATION ERROR :\n"
@@ -920,7 +920,7 @@ def test_extract_diagnostics_keeps_contract_lines_and_drops_tool_noise(tmp_path)
     diagnostics = extract_diagnostics("Rust", rust)
     assert diagnostics[0] == "error[E0432]: unresolved import `snoack_python_goto::goto`"
     assert " --> tests/public_tests/test_public_goto.rs:3:5" in diagnostics
-    # warning 段的位置行不是契约诊断，必须丢弃。
+    # Location lines under warnings are not contract diagnostics and must be dropped.
     assert not any("src/lib.rs:11:46" in row for row in diagnostics)
     assert not any("could not compile" in row for row in diagnostics)
 
@@ -952,7 +952,7 @@ def test_extract_diagnostics_attaches_source_context_lines(tmp_path):
     py_file = tmp_path / "demo.py"
     py_file.write_text("p1\np2_bad\np3\n", encoding="utf-8")
 
-    # Java 路径映射、去重、越界路径忽略
+    # Java path mapping, deduplication, and ignoring paths outside the project root
     jlog = tmp_path / "java.log"
     jlog.write_text(
         "[ERROR] /workspace/src/main/java/Demo.java:[4,10] illegal escape character\n"
@@ -988,7 +988,7 @@ def test_extract_diagnostics_attaches_source_context_lines(tmp_path):
     assert "  Context (demo.py:1-3):" in pdiag
     assert "  >    2 | p2_bad" in pdiag
 
-    # Rust 自带上下文，不重复附加
+    # Rust includes spans natively; do not duplicate context lines
     rlog = tmp_path / "rs.log"
     rlog.write_text("error[E0432]: unresolved import\n --> src/lib.rs:1:5\n", encoding="utf-8")
     rdiag = extract_diagnostics("Rust", rlog, project=tmp_path)
@@ -1106,18 +1106,18 @@ def test_run_target_tests_timeout_attaches_repair_diagnostics(tmp_path, monkeypa
         return subprocess.TimeoutExpired(cmd=["docker", "run"], timeout=240)
 
     monkeypatch.setattr(validation, "_docker_run_tests", fake_docker)
-    with pytest.raises(RuntimeError, match="超时未完成") as exc_info:
+    with pytest.raises(RuntimeError, match="timed out") as exc_info:
         validation.run_target_tests(
             "Python", [{"filePath": "public_tests/test_pool.py", "name": "test_submit", "startLine": 1}],
             tmp_path / "orig", project, logs, None, base_image="img:latest",
         )
     diags = exc_info.value.repair_diagnostics
     assert any("AttributeError" in line for line in diags)
-    assert any("超时" in line and "daemon" in line for line in diags)
+    assert any("timed out" in line and "daemon" in line for line in diags)
 
 
 def test_contract_failure_and_test_failure_diagnostics_cover_all_languages(tmp_path):
-    """五种目标语言的运行期异常与断言失败均抽取诊断，无匹配模式时回退尾部日志。"""
+    """Extract runtime/assertion diagnostics for all five languages with tail fallback."""
     contract = tmp_path / "contract.log"
     contract.write_text(
         "E   AttributeError: 'PlayToPauseMorph' object has no attribute 'isPlaying'\n"
@@ -1160,7 +1160,7 @@ def test_contract_failure_and_test_failure_diagnostics_cover_all_languages(tmp_p
 
 
 def test_repair_rejects_missing_and_retries_instead_of_failing_the_repository(tmp_path, monkeypatch):
-    """回复中包含已废弃的 missing 字段时按格式错误重试，不让硬失败终止整仓。"""
+    """Retry replies containing the removed missing field as format errors."""
     settings, api, key = _single_batch_fixture(tmp_path)
     monkeypatch.setattr(main, "Localization", lambda cfg, **_: api)
     monkeypatch.setattr(main, "find_target_dependencies", lambda *args, **kwargs: [])
@@ -1181,7 +1181,7 @@ def test_repair_rejects_missing_and_retries_instead_of_failing_the_repository(tm
 
     def respond(messages):
         calls.append(messages)
-        # 首个回复是首轮翻译；其后进入修正轮，第一次把诊断符号塞进 missing。
+        # First reply is initial translation; next is repair attempt containing deprecated missing field.
         if len(calls) == 1:
             return {"content": json.dumps({"create_files": {"calc.py": "def add(a, b): return a + b\n"},
                                            "edits": [], "implemented": [key]}),
@@ -1199,12 +1199,12 @@ def test_repair_rejects_missing_and_retries_instead_of_failing_the_repository(tm
     summary = main.run_repository(settings)
     assert summary["status"] == "passed"
     assert len(probes) == 2
-    # 首轮翻译 1 次 + 修正轮被拒后重答 1 次 + 格式修正 1 次。
+    # 1 initial translation + 1 rejected repair + 1 format retry.
     assert len(calls) == 3
 
 
 def test_unified_monotonic_repair_round_across_compile_and_runtime_failure(tmp_path, monkeypatch):
-    """同一轮先遇编译错误、后遇运行期测试失败时，repair_round 单调递增且日志不覆盖。"""
+    """Keep repair_round monotonic across compile then test failures without overwriting logs."""
     settings, api, key = _single_batch_fixture(tmp_path)
     monkeypatch.setattr(main, "Localization", lambda cfg, **_: api)
     monkeypatch.setattr(main, "find_target_dependencies", lambda *args, **kwargs: [])
@@ -1225,7 +1225,7 @@ def test_unified_monotonic_repair_round_across_compile_and_runtime_failure(tmp_p
         nonlocal test_calls
         test_calls += 1
         if test_calls == 1:
-            exc = RuntimeError("容器公测命令失败，退出码 1")
+            exc = RuntimeError("Container public tests failed with exit code 1")
             exc.repair_diagnostics = ["E   AssertionError: assert 1 == 2"]
             raise exc
         return {"passed_cases": [("public_tests/test_calc.py", "test_add")], "passed_instances": 1}
@@ -1258,7 +1258,7 @@ def test_unified_monotonic_repair_round_across_compile_and_runtime_failure(tmp_p
 
 
 def test_source_blocks_raises_when_exceeding_max_chars_budget(tmp_path):
-    """源码上下文超出字符预算时显式报错，不静默丢弃项目依赖。"""
+    """Raise explicitly when source context exceeds the character budget."""
     src_root = tmp_path / "source"
     src_root.mkdir()
     (src_root / "entry.py").write_text("def entry_fn():\n    return 1\n", encoding="utf-8")
@@ -1275,7 +1275,7 @@ def test_source_blocks_raises_when_exceeding_max_chars_budget(tmp_path):
             "external": [],
         },
     }
-    with pytest.raises(ValueError, match="字符预算"):
+    with pytest.raises(ValueError, match="character budget"):
         translate_batch.source_blocks(src_root, ranges, "Python", max_chars=70)
 
     blocks = translate_batch.source_blocks(src_root, ranges, "Python", max_chars=500)
@@ -1283,7 +1283,7 @@ def test_source_blocks_raises_when_exceeding_max_chars_budget(tmp_path):
 
 
 def test_validated_files_rejects_invalid_unknown_and_duplicate_implemented_items(tmp_path):
-    """implemented 包含非法结构、非本批 source_entries 或重复项时显式抛出 ReplyFormatError。"""
+    """Raise ReplyFormatError for malformed, unknown, or duplicate implemented entries."""
     from localization.llm import ReplyFormatError
 
     project = tmp_path / "target"
@@ -1300,19 +1300,19 @@ def test_validated_files_rejects_invalid_unknown_and_duplicate_implemented_items
             "finish_reason": "stop",
         }
 
-    with pytest.raises(ReplyFormatError, match="源函数定位键"):
+    with pytest.raises(ReplyFormatError, match="source key containing name"):
         translate_batch.validated_files(make_reply(["bad_item"]), project, "C#", [entry], {})
-    with pytest.raises(ReplyFormatError, match="非本批 source_entries"):
+    with pytest.raises(ReplyFormatError, match="not in this batch's source_entries"):
         translate_batch.validated_files(
             make_reply([{"filePath": "src/TradingClient.cs", "name": "buy", "startLine": 27}]),
             project, "C#", [entry], {},
         )
-    with pytest.raises(ReplyFormatError, match="非本批 source_entries"):
+    with pytest.raises(ReplyFormatError, match="not in this batch's source_entries"):
         translate_batch.validated_files(
             make_reply([{"filePath": "src/App.java", "name": "other", "startLine": 1}]),
             project, "C#", [entry], {},
         )
-    with pytest.raises(ReplyFormatError, match="重复项"):
+    with pytest.raises(ReplyFormatError, match="duplicate entry"):
         translate_batch.validated_files(make_reply([entry, entry]), project, "C#", [entry], {})
 
     produced, implemented = translate_batch.validated_files(make_reply([entry]), project, "C#", [entry], {})
@@ -1321,7 +1321,7 @@ def test_validated_files_rejects_invalid_unknown_and_duplicate_implemented_items
 
 
 def test_last_empty_batch_repairs_when_reuse_previous_fails_with_diagnostics(tmp_path, monkeypatch):
-    """末批映射为空走 reuse_previous，若携带诊断失败则触发 translate_repair 而不是 repairs=0 退出。"""
+    """Trigger translate_repair when the final reuse_previous batch fails with diagnostics."""
     dataset = tmp_path / "dataset"
     source, target_root = _make_harbor_demo(
         dataset / "Python_to_Rust/demo",
@@ -1385,7 +1385,7 @@ def test_last_empty_batch_repairs_when_reuse_previous_fails_with_diagnostics(tmp
         nonlocal test_calls
         test_calls += 1
         if len(cum_cases) == 2 and test_calls == 2:
-            exc = RuntimeError("容器公测命令失败，退出码 101")
+            exc = RuntimeError("Container public tests failed with exit code 101")
             exc.repair_diagnostics = ["error[E0432]: unresolved import `demo::extra`"]
             raise exc
         return {"passed_cases": [(c["filePath"], c["name"]) for c in cum_cases], "passed_instances": len(cum_cases)}
@@ -1416,7 +1416,7 @@ def test_last_empty_batch_repairs_when_reuse_previous_fails_with_diagnostics(tmp
         "codegraph": {"base_url": "http://127.0.0.1:3000", "timeout_seconds": 30},
         "output_dir": str(out),
     }
-    with pytest.raises(RuntimeError, match="容器公测命令失败"):
+    with pytest.raises(RuntimeError, match="Container public tests failed"):
         main.run_repository(settings)
     assert len(llm_calls) == 1
     batch2 = json.loads((out / "test-model/logs/Python_to_Rust/demo/batch_002/summary.json").read_text())
@@ -1424,7 +1424,7 @@ def test_last_empty_batch_repairs_when_reuse_previous_fails_with_diagnostics(tmp
 
 
 def test_configure_logging_and_phase_progress(tmp_path, monkeypatch, caplog):
-    """CLI 日志初始化不重复挂载 stderr 句柄，且 run_repository 会输出阶段进度并记录 localization INFO。"""
+    """Ensure _configure_logging is idempotent and configures console stderr handlers."""
     import logging
     import sys
 
@@ -1465,7 +1465,7 @@ def test_file_tools_create_and_edit_contracts(tmp_path):
     project = tmp_path / "target"
     project.mkdir()
 
-    # 1. create_file 新建成功；对已存在路径抛 ReplyFormatError
+    # 1. create_file succeeds for new files and rejects existing paths with ReplyFormatError
     created_path, created_bytes = create_file(
         "calc.py", "def add(a, b):\n    return a + b\n",
         project=project, language="Python", existing_paths=set(),
@@ -1475,7 +1475,7 @@ def test_file_tools_create_and_edit_contracts(tmp_path):
     with pytest.raises(ReplyFormatError, match="edits"):
         create_file("calc.py", "def x(): pass\n", project=project, language="Python", existing_paths={"calc.py"})
 
-    # 2. edit_file 支持多 hunk 顺序替换及行尾空白宽容回退
+    # 2. edit_file supports ordered multi-hunk edits and trailing-whitespace fallback
     target_files = {"calc.py": "def add(a, b):  \n    return a + b\n\ndef helper():\n    return 1\n"}
     edited_path, edited_bytes = edit_file(
         "calc.py",
@@ -1492,26 +1492,26 @@ def test_file_tools_create_and_edit_contracts(tmp_path):
         "def add(a, b):\n    return a + b\n\ndef sub(a, b):\n    return a - b\n\ndef helper():\n    return 2\n"
     )
 
-    # 3. 不存在文件、未命中与多处命中均抛 ReplyFormatError
+    # 3. Missing files, no match, and multiple matches raise ReplyFormatError
     with pytest.raises(ReplyFormatError, match="create_files"):
         edit_file("missing.py", [{"path": "missing.py", "search": "a", "replace": "b"}],
                   project=project, language="Python", target_files=target_files)
-    with pytest.raises(ReplyFormatError, match="未找到匹配"):
+    with pytest.raises(ReplyFormatError, match="No matching search snippet"):
         edit_file("calc.py", [{"path": "calc.py", "search": "not_here", "replace": "x"}],
                   project=project, language="Python", target_files=target_files)
     dup_files = {"calc.py": "return 1\nother\nreturn 1\n"}
-    with pytest.raises(ReplyFormatError, match="命中 2 处") as dup_exc:
+    with pytest.raises(ReplyFormatError, match="matched 2 times") as dup_exc:
         edit_file("calc.py", [{"path": "calc.py", "search": "return 1", "replace": "return 2"}],
                   project=project, language="Python", target_files=dup_files)
-    assert "第 1 行" in str(dup_exc.value) and "第 3 行" in str(dup_exc.value)
-    # 允许原样保留的 edit（例如后批无需改代码时）
+    assert "lines 1, 3" in str(dup_exc.value)
+    # Allow no-op edits (e.g., when a subsequent batch needs no change)
     _, noop_bytes = edit_file(
         "calc.py", [{"path": "calc.py", "search": "def helper():\n    return 1", "replace": "def helper():\n    return 1"}],
         project=project, language="Python", target_files=target_files,
     )
     assert noop_bytes.decode("utf-8") == target_files["calc.py"]
 
-    # 4. validated_files 禁止同一路径同时出现在 create_files 与 edits
+    # 4. validated_files forbids placing the same path in both create_files and edits
     overlap_reply = {
         "content": json.dumps({
             "create_files": {"calc.py": "def a(): pass\n"},
@@ -1520,12 +1520,12 @@ def test_file_tools_create_and_edit_contracts(tmp_path):
         }),
         "finish_reason": "stop",
     }
-    with pytest.raises(ReplyFormatError, match="同时出现"):
+    with pytest.raises(ReplyFormatError, match="both create_files and edits"):
         translate_batch.validated_files(overlap_reply, project, "Python", [], target_files)
 
-    # 5. READONLY_DIRS 与非法构建文件均抛 ReplyFormatError 并给出明确指引
+    # 5. READONLY_DIRS and invalid build files raise ReplyFormatError with guidance
     for readonly_path in ("tests/test_main.cpp", "public_tests/a.cpp"):
-        with pytest.raises(ReplyFormatError, match="只读测试目录"):
+        with pytest.raises(ReplyFormatError, match="read-only test directories"):
             create_file(readonly_path, "int x;\n", project=project, language="C++", existing_paths=set())
     with pytest.raises(ReplyFormatError) as exc_info:
         create_file("src/CMakeLists.txt", "cmake_minimum_required(VERSION 3.16)\n",
@@ -1535,7 +1535,7 @@ def test_file_tools_create_and_edit_contracts(tmp_path):
 
 
 def test_run_repositories_serial_skip_and_failure_isolation(tmp_path, monkeypatch):
-    """串行执行列表仓库：自动跳过已有工作区，单仓失败不中断后续仓库，并生成 run_summary.json。"""
+    """Run repositories serially, skipping existing workspaces and isolating failures."""
     dataset = tmp_path / "harbor_dataset"
     out = tmp_path / "results"
     (out / "test-model/workspace/Java_to_Python/already_done").mkdir(parents=True)
@@ -1567,8 +1567,10 @@ def test_run_repositories_serial_skip_and_failure_isolation(tmp_path, monkeypatc
     assert summary["passed"] == ["good_repo", "last_repo"]
     assert summary["failed"] == ["bad_repo"]
     assert summary["skipped"] == ["already_done"]
-    assert summary["results"]["good_repo"] == {"status": "passed", "reward": 1.0}
-    assert summary["results"]["bad_repo"] == {"status": "failed", "error": "boom"}
+    assert summary["results"]["good_repo"] == {"status": "passed", "reward": 1.0, "metrics": None}
+    assert summary["results"]["bad_repo"]["status"] == "failed"
+    assert summary["results"]["bad_repo"]["error"] == "boom"
+    assert summary["results"]["bad_repo"]["elapsed_seconds"] >= 0.0
     assert summary["results"]["already_done"] == {"status": "skipped", "reason": "workspace_exists"}
 
     saved = json.loads((out / "test-model/logs/Java_to_Python/run_summary.json").read_text(encoding="utf-8"))
@@ -1576,7 +1578,7 @@ def test_run_repositories_serial_skip_and_failure_isolation(tmp_path, monkeypatc
 
 
 def test_run_repositories_all_projects_lists_sorted_harbor_tasks(tmp_path, monkeypatch):
-    """all_projects=True 时按目录名顺序扫描并运行含 task.toml 的仓库，忽略无关目录。"""
+    """all_projects=True scans and runs Harbor tasks in sorted order, ignoring unrelated dirs."""
     dataset = tmp_path / "harbor_dataset"
     _make_harbor_demo(dataset / "Java_to_Python/repo_b")
     _make_harbor_demo(dataset / "Java_to_Python/repo_a")
@@ -1604,7 +1606,7 @@ def test_run_repositories_all_projects_lists_sorted_harbor_tasks(tmp_path, monke
 
 
 def test_main_cli_overrides_and_exit_code(tmp_path, monkeypatch, capsys):
-    """CLI 支持 --config / --source_lang / --target_lang 覆盖，并在有失败仓库时返回退出码 1。"""
+    """CLI supports --config / --source_lang / --target_lang and exits 1 on failures."""
     cfg_path = tmp_path / "custom.yaml"
     cfg_path.write_text(
         "dataset:\n"
@@ -1639,7 +1641,7 @@ def test_main_cli_overrides_and_exit_code(tmp_path, monkeypatch, capsys):
 
 
 def test_run_all_pairs_runs_pairs_serially_and_writes_summary(tmp_path, monkeypatch):
-    """all_pairs 按翻译对名称顺序串行运行可用翻译对并写出 all_pairs_summary.json，目录无效时显式报错。"""
+    """run_all_pairs runs supported pairs serially, writes all_pairs_summary.json, and validates dataset path."""
     dataset = tmp_path / "harbor_dataset"
     out = tmp_path / "results"
     _make_harbor_demo(
@@ -1692,17 +1694,17 @@ def test_run_all_pairs_runs_pairs_serially_and_writes_summary(tmp_path, monkeypa
     saved = json.loads((out / "test-model/logs/all_pairs_summary.json").read_text(encoding="utf-8"))
     assert saved == summary
 
-    with pytest.raises(ValueError, match="数据集目录不存在"):
+    with pytest.raises(ValueError, match="Dataset directory does not exist"):
         main.run_all_pairs({**settings, "dataset": {**settings["dataset"], "path": str(tmp_path / "missing")}})
 
     empty_dir = tmp_path / "empty_dataset"
     empty_dir.mkdir()
-    with pytest.raises(ValueError, match="未找到支持的翻译对目录"):
+    with pytest.raises(ValueError, match="No supported translation-pair directories"):
         main.run_all_pairs({**settings, "dataset": {**settings["dataset"], "path": str(empty_dir)}})
 
 
 def test_main_all_pairs_switch_and_cli_override(tmp_path, monkeypatch, capsys):
-    """dataset.all_pairs=true 走 run_all_pairs 且有失败时返回退出码 1；CLI 显式传语言对时回退单对运行；非布尔值报错。"""
+    """dataset.all_pairs=true calls run_all_pairs; CLI pair overrides to single pair; non-bool raises."""
     cfg_path = tmp_path / "all_pairs.yaml"
     cfg_path.write_text(
         "dataset:\n"
@@ -1754,3 +1756,69 @@ def test_main_all_pairs_switch_and_cli_override(tmp_path, monkeypatch, capsys):
     )
     with pytest.raises(ValueError, match="dataset.all_pairs"):
         main.main(["--config", str(bad_cfg)])
+
+
+def test_run_repository_writes_unified_run_log_and_metrics(tmp_path, monkeypatch):
+    """run_repository writes formatted run.log (both packages), logs batches passed before Harbor, and aggregates metrics."""
+    import logging
+
+    settings, api, key = _single_batch_fixture(tmp_path / "metrics_repo")
+    monkeypatch.setattr(main, "Localization", lambda cfg, **_: api)
+    monkeypatch.setattr(main, "load_model_settings", lambda: {"model": "provider/test-model"})
+    monkeypatch.setattr(main, "prepare_target_test_config", lambda *args, **kwargs: {"pytest.ini": ""})
+
+    def fake_translate(batch, candidate, test_paths, build_files, batch_logs, previous, deps):
+        logging.getLogger("localization.mapping").info("mapping INFO sentinel")
+        with main.llm.usage_scope() as _:
+            main.llm.request_with_feedback(
+                [{"role": "user", "content": "translate"}],
+                lambda r: r,
+                "translation",
+                send=lambda _m: {"content": "{}", "finish_reason": "stop",
+                                 "usage": {"prompt_tokens": 100, "completion_tokens": 40, "total_tokens": 140}},
+            )
+        target = candidate / "calc.py"
+        target.write_text("def add(a, b): return a + b\n", encoding="utf-8")
+        return {"generated_files": ["calc.py"], "implemented": [key]}
+
+    monkeypatch.setattr(main, "translate_batch", fake_translate)
+    monkeypatch.setattr(main, "probe_compilation", lambda *args, **kwargs: [])
+    monkeypatch.setattr(main, "run_target_tests", lambda *args, **kwargs: {"passed_cases": [], "passed_instances": 1})
+    monkeypatch.setattr(
+        main, "run_harbor_verifier",
+        lambda *args, **kwargs: {"reward": 1.0, "passed": True, "staged_files": ["calc.py"]},
+    )
+
+    pair_summary = main.run_repositories({
+        **settings,
+        "dataset": {**settings["dataset"], "all_projects": False, "projects": ["demo"]},
+    })
+    repo_logs = Path(settings["output_dir"]) / "test-model/logs/Java_to_Python/demo"
+    run_log = (repo_logs / "run.log").read_text(encoding="utf-8")
+    assert not (repo_logs / "localization.log").exists()
+    assert "[INFO] [localization.mapping] mapping INFO sentinel" in run_log
+    assert "[INFO] [translation.main] [demo] All 1 batches passed public tests" in run_log
+    passed_pos = run_log.index("All 1 batches passed public tests")
+    harbor_pos = run_log.index("Harbor private verification finished")
+    assert passed_pos < harbor_pos
+
+    batch_summary = json.loads((repo_logs / "batch_001/summary.json").read_text(encoding="utf-8"))
+    assert batch_summary["metrics"]["llm"]["calls"] == 1
+    assert batch_summary["metrics"]["llm"]["total_tokens"] == 140
+    assert batch_summary["metrics"]["llm"]["by_stage"]["translation"]["prompt_tokens"] == 100
+    assert batch_summary["metrics"]["elapsed_seconds"] >= 0.0
+
+    repo_summary = json.loads((repo_logs / "summary.json").read_text(encoding="utf-8"))
+    assert repo_summary["metrics"]["llm"]["total_tokens"] == 140
+    assert repo_summary["metrics"]["repair_rounds"] == 0
+    assert pair_summary["metrics"]["llm_calls"] == 1
+    assert pair_summary["metrics"]["total_tokens"] == 140
+    assert pair_summary["metrics"]["repair_rounds"] == 0
+    assert pair_summary["metrics"]["elapsed_seconds"] >= 0.0
+
+    all_summary = main.run_all_pairs({
+        **settings,
+        "dataset": {**settings["dataset"], "all_pairs": True},
+    })
+    assert all_summary["metrics"]["total_tokens"] == 0  # skipped existing workspace
+    assert all_summary["skipped"] == 1
