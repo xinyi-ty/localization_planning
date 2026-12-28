@@ -80,6 +80,8 @@ def _map_case(
     business_functions: Callable[[IndexIdentity], tuple[list[dict], list[dict]]],
     source_language: str,
     target_language: str,
+    *,
+    use_source_test_bridge: bool = True,
 ) -> list[dict]:
     """Locate business entries via source tests first; fall back to direct business retrieval."""
     label = _case_label(ref)
@@ -100,6 +102,9 @@ def _map_case(
             _key_labels(candidates),
         )
         return verify_candidates(ref, context, candidates, records, source_language, target_language, [])
+
+    if not use_source_test_bridge:
+        return direct_business("Source-test bridge disabled by ablation")
 
     shortlist = rank_tests(vectors, query_symbols, SOURCE_TEST_LIMIT)
     results = [business_functions(index_identity(test)) for test in shortlist]
@@ -143,6 +148,8 @@ def map_tests(
     service: "Localization",
     project: dict,
     batches: dict[int | str, list[dict]],
+    *,
+    use_source_test_bridge: bool = True,
 ) -> dict[int, list[dict]]:
     """Match target tests to source tests, traverse calls to business symbols, and verify via LLM."""
     analysis = service._test_analysis(project)
@@ -181,9 +188,12 @@ def map_tests(
             test_files,
         )
 
-    # Filter out source tests with no business entries so they do not crowd retrieval slots.
-    with_entries = [record for record in originals if business_functions(index_identity(record["key"]))[0]]
-    usable = with_entries or originals
+    if use_source_test_bridge:
+        # Filter out source tests with no business entries so they do not crowd retrieval slots.
+        with_entries = [record for record in originals if business_functions(index_identity(record["key"]))[0]]
+        usable = with_entries or originals
+    else:
+        usable = []
 
     if service._embedding_model is None:
         settings = service.config["mapping"]
@@ -217,7 +227,9 @@ def map_tests(
                 entry["key"]["name"] for entry in business_functions(index_identity(record["key"]))[0]
             )
             for index, record in enumerate(usable)
-        },
+        }
+        if use_source_test_bridge
+        else {},
     )
     rank_business = make_ranker(
         business_pool,
@@ -248,6 +260,7 @@ def map_tests(
                 business_functions,
                 service.source,
                 service.target,
+                use_source_test_bridge=use_source_test_bridge,
             )
             selected.update((index_identity(key), key) for key in matches)
         unique_keys = {}

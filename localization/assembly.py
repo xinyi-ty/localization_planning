@@ -121,7 +121,7 @@ def _assemble_round(stage: dict, analysis: dict, graph: CodeGraph, number: int) 
     ) -> list[dict[str, str]]:
         updated = {
             **payload,
-            "previous_selection": str(response.get("content", ""))[:1200],
+            "previous_selection": str(response.get("content", ""))[: llm.FEEDBACK_REPLY_LIMIT],
             "validation_error": "\n".join([str(exc), *getattr(exc, "__notes__", ())]),
         }
         return build_messages(RANGE_ASSEMBLY_PROMPT, updated)
@@ -223,6 +223,35 @@ def iter_assembled_tests(
             exc.add_note(f"Cumulative public-test assembly failed for round {index}")
             raise
         yield index, [str(round_dir / Path(path).relative_to(staging)) for path in paths]
+
+
+def materialize_original_tests(
+    batches: dict[int | str, list[dict]],
+    analysis: dict,
+    *,
+    output_dir: Path,
+) -> Iterator[tuple[int, list[str]]]:
+    """Materialize original public-test files untouched for single-batch ablation."""
+    check_snapshot(analysis["snapshot"])
+    batches = finalize_batches(batches, analysis, require_all=True)
+    if len(batches) != 1:
+        raise ValueError("Original-test materialization requires a single batch")
+    output = _assembly_output(output_dir, analysis)
+    output.mkdir()
+    index = next(iter(batches))
+    round_dir = output / f"round_{index:03d}"
+    source_root = Path(analysis["snapshot"]["root"])
+    with tempfile.TemporaryDirectory(prefix=".assemble-", dir=output) as temporary:
+        staging = Path(temporary) / "round"
+        target = staging / "target_project"
+        target.mkdir(parents=True)
+        for name in sorted(analysis["files"]):
+            destination = target / name
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source_root / name, destination)
+        staging.rename(round_dir)
+    names = sorted({ref["filePath"] for ref in batches[index]})
+    yield index, [str(round_dir / "target_project" / name) for name in names]
 
 
 def assemble_tests(

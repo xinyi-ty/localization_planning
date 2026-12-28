@@ -23,3 +23,11 @@ mapping:
   document_prompt: "Candidate code snippet:\n"
   # Max tokens per encoding chunk, including the prompt prefix
   max_length: 4096
+
+ablation:
+  # A1: skip LLM batch planning and cumulative test assembly (run all public tests as one batch)
+  disable_batching: false
+  # A2: skip cross-language mapping and slicing (feed all source business files directly)
+  disable_localization: false
+  # A3: keep mapping and slicing, but skip source tests and call-graph bridge (direct business retrieval)
+  disable_source_test_bridge: false

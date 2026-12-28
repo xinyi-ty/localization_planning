@@ -13,15 +13,20 @@ from pathlib import Path
 from localization import Localization, llm
 from localization.config import (
     PAIRS,
+    ablation_settings,
+    files_under,
     list_harbor_repositories,
     load_config,
     load_harbor_task,
     pair_name,
     public_directories,
 )
+from localization.file_context import SourceText
 from localization.llm import load_model_settings
+from localization.mapping_sources import is_test_file
 
 from .build_config import prepare_target_test_config
+from .file_tools import SOURCE_LAYOUTS
 from .harbor_verifier import run_harbor_verifier
 from .target_dependencies import find_target_dependencies
 from .target_project import PublishedTranslation, prepare_candidate, publish_project, seed_initial_business_files
@@ -75,6 +80,35 @@ def _run_metrics(started: float, usage: llm.LLMUsageTracker, repair_rounds: int)
         "llm": usage.snapshot(),
         "repair_rounds": repair_rounds,
     }
+
+
+def _is_source_test_path(rel: Path) -> bool:
+    return is_test_file(rel) or rel.stem.startswith("test_") or rel.stem.endswith(("_test", "_tests", "Test", "Tests"))
+
+
+def _full_source_ranges(source_root: Path, source_language: str) -> dict:
+    """Collect full-file spans for all source business files when localization is disabled."""
+    suffixes = {ext for exts in SOURCE_LAYOUTS[source_language].values() for ext in exts}
+    project_spans: list[dict] = []
+    for path in files_under(source_root):
+        rel = path.relative_to(source_root)
+        if path.suffix not in suffixes or _is_source_test_path(rel):
+            continue
+        lines = SourceText(path.read_bytes(), source_language == "Python").text.splitlines()
+        if not lines:
+            continue
+        rel_posix = rel.as_posix()
+        project_spans.append(
+            {
+                "filePath": rel_posix,
+                "name": path.stem,
+                "startLine": 1,
+                "endLine": len(lines),
+            }
+        )
+    if not project_spans:
+        raise ValueError(f"No {source_language} business source files found under {source_root}")
+    return {"entry_units": [], "dependencies": {"project": project_spans, "external": []}}
 
 
 def _record_deferred_batch(
@@ -227,7 +261,8 @@ def run_repository(config: dict) -> dict:
     prev_trans_level = logging.NOTSET
     batch_summary = {}
     total_repair_rounds = 0
-    summary = {"status": "running", "last_passed_batch": None, "batches": {}}
+    ablation = ablation_settings(config)
+    summary = {"status": "running", "last_passed_batch": None, "batches": {}, "ablation": ablation}
     with llm.usage_scope() as repo_usage:
         try:
             # 1. Prepare isolated workspace and log directory.
@@ -297,12 +332,17 @@ def run_repository(config: dict) -> dict:
 
             # 2. Plan batches once; advance cumulative test assembly lazily per batch.
             phase = "planning"
-            batches = locator.plan_tests(pair, repo_name)
+            test_roots = public_directories(paths.original_tests)
+            if ablation["disable_batching"]:
+                batches = locator.single_batch_tests(pair, repo_name)
+                assembled_rounds = locator.iter_original_tests(batches, test_roots, output_dir=assembly)
+                logger.info("[%s] Batching disabled by ablation; running all cases as 1 batch", repo_name)
+            else:
+                batches = locator.plan_tests(pair, repo_name)
+                assembled_rounds = locator.iter_assembled_tests(batches, test_roots, output_dir=assembly)
+                logger.info("[%s] Planned %d batches", repo_name, len(batches))
             total_batches = len(batches)
             write_summary(logs / "plan.json", batches)
-            logger.info("[%s] Planned %d batches", repo_name, total_batches)
-            test_roots = public_directories(paths.original_tests)
-            assembled_rounds = locator.iter_assembled_tests(batches, test_roots, output_dir=assembly)
             summary["batches"] = dict.fromkeys(batches, "not_run")
             write_summary(logs / "summary.json", summary)
 
@@ -343,16 +383,30 @@ def run_repository(config: dict) -> dict:
                     effective_new_cases = [*pending_cases, *new_cases]
                     if pending_cases:
                         batch_summary["remapped_pending_cases"] = len(pending_cases)
-                    located = _locate_batch_work(
-                        locator,
-                        repo_name,
-                        number,
-                        effective_new_cases,
-                        summary["last_passed_batch"],
-                        last_batch,
-                        batch_summary,
-                        batch_logs,
-                    )
+                    if ablation["disable_localization"]:
+                        ranges = _full_source_ranges(paths.source, locator.source)
+                        write_summary(
+                            batch_logs / "mapping.json",
+                            {
+                                "batch": number,
+                                "cases": effective_new_cases,
+                                "functions": [],
+                                "ablation": "disable_localization",
+                            },
+                        )
+                        write_summary(batch_logs / "source_ranges.json", ranges)
+                        located = {"source_functions": [], "source_ranges": ranges}
+                    else:
+                        located = _locate_batch_work(
+                            locator,
+                            repo_name,
+                            number,
+                            effective_new_cases,
+                            summary["last_passed_batch"],
+                            last_batch,
+                            batch_summary,
+                            batch_logs,
+                        )
                     if located is None and summary["last_passed_batch"] is None:
                         logger.info(
                             "[%s] Batch %d/%d deferred (no confirmed mapping yet)", repo_name, number, total_batches
@@ -643,6 +697,7 @@ def _aggregate_repo_metrics(results: dict[str, dict], started: float) -> dict:
 
 def run_repositories(config: dict) -> dict:
     """Run all configured repositories serially, isolating per-repo failures."""
+    ablation = ablation_settings(config)
     pair_started = time.perf_counter()
     pair, model, pending, skipped = resolve_repositories(config)
     logs_pair = (Path(config["output_dir"]).expanduser() / model).resolve() / "logs" / pair
@@ -675,6 +730,7 @@ def run_repositories(config: dict) -> dict:
 
     summary = {
         "translation_pair": pair,
+        "ablation": ablation,
         "total": len(pending) + len(skipped),
         "passed": passed,
         "failed": failed,
@@ -698,6 +754,7 @@ def run_repositories(config: dict) -> dict:
 
 def run_all_pairs(config: dict) -> dict:
     """Run all supported translation pairs present in dataset.path serially and write aggregate summary."""
+    ablation = ablation_settings(config)
     all_started = time.perf_counter()
     dataset = config["dataset"]
     dataset_root = Path(dataset["path"]).expanduser().resolve()
@@ -739,6 +796,7 @@ def run_all_pairs(config: dict) -> dict:
 
     summary = {
         "pairs": pairs,
+        "ablation": ablation,
         "total": total,
         "passed": passed,
         "failed": failed,

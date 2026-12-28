@@ -1,4 +1,4 @@
-"""Batch source/test context slicing (with budget check) and output contract validation."""
+"""Batch source/test context slicing and output contract validation."""
 
 from pathlib import Path
 
@@ -9,7 +9,6 @@ from localization.llm import ReplyFormatError, json_response
 from .file_tools import SOURCE_LAYOUTS, create_file, edit_file
 
 MAX_RESOURCE_TEXT_BYTES = 16_384
-MAX_SOURCE_CONTEXT_CHARS = 60_000
 
 
 def _validated_span(
@@ -44,14 +43,8 @@ def _merge_spans(spans: list[tuple[int, int]]) -> list[list[int]]:
     return merged
 
 
-def source_blocks(
-    source_root: Path,
-    ranges: dict,
-    language: str,
-    *,
-    max_chars: int = MAX_SOURCE_CONTEXT_CHARS,
-) -> list[dict]:
-    """Extract source blocks for entries and project dependencies; fail when over character budget."""
+def source_blocks(source_root: Path, ranges: dict, language: str) -> list[dict]:
+    """Extract merged source blocks for entries and project dependencies."""
     file_lines: dict[str, list[str]] = {}
     spans_by_file: dict[str, list[tuple[int, int]]] = {}
     for row in (*ranges["entry_units"], *ranges["dependencies"]["project"]):
@@ -59,18 +52,11 @@ def source_blocks(
         spans_by_file.setdefault(name, []).append((first, last))
 
     blocks = []
-    total_chars = 0
     for name in sorted(spans_by_file):
         lines = file_lines[name]
         for first, last in _merge_spans(spans_by_file[name]):
             text = "".join(lines[first - 1 : last])
-            total_chars += len(text)
             blocks.append({"filePath": name, "startLine": first, "endLine": last, "source": text})
-    if total_chars > max_chars:
-        raise ValueError(
-            f"Source context exceeds the {max_chars}-character budget (actual {total_chars} characters); "
-            "split batches more finely or inspect dependency slices"
-        )
     return blocks
 
 

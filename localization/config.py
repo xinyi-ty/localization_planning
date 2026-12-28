@@ -9,6 +9,7 @@ import yaml
 
 ALIASES = {"python": "Python", "java": "Java", "c#": "C#", "csharp": "C#", "c++": "C++", "cpp": "C++", "rust": "Rust"}
 SDK_LANGUAGES = {"Python": "python", "Java": "java", "C#": "csharp", "C++": "cpp", "Rust": "rust"}
+ABLATION_KEYS = ("disable_batching", "disable_localization", "disable_source_test_bridge")
 PAIRS = {
     "C#_to_Java",
     "C++_to_Python",
@@ -44,6 +45,27 @@ def language(value: str) -> str:
     if not isinstance(value, str) or value.lower() not in ALIASES:
         raise ValueError("Unknown language: " + str(value))
     return ALIASES[value.lower()]
+
+
+def ablation_settings(config: dict) -> dict[str, bool]:
+    """Parse and validate optional boolean ablation switches."""
+    raw = config.get("ablation")
+    if raw is None:
+        return dict.fromkeys(ABLATION_KEYS, False)
+    if not isinstance(raw, dict):
+        raise ValueError("ablation config section must be a mapping")
+    unknown = sorted(set(raw) - set(ABLATION_KEYS))
+    if unknown:
+        raise ValueError(f"Unknown ablation switch(es): {', '.join(unknown)}")
+    settings: dict[str, bool] = {}
+    for key in ABLATION_KEYS:
+        value = raw.get(key, False)
+        if type(value) is not bool:
+            raise ValueError(f"ablation.{key} must be a boolean (true or false)")
+        settings[key] = value
+    if settings["disable_localization"] and settings["disable_source_test_bridge"]:
+        raise ValueError("ablation.disable_localization and ablation.disable_source_test_bridge cannot both be true")
+    return settings
 
 
 def pair_name(value: str) -> str:

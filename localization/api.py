@@ -4,9 +4,9 @@ from collections.abc import Iterable, Iterator
 from copy import deepcopy
 from pathlib import Path
 
-from .assembly import assemble_tests, iter_assembled_tests
+from .assembly import assemble_tests, iter_assembled_tests, materialize_original_tests
 from .codegraph import CodeGraph, request_scope, symbol_identity, symbol_key
-from .config import language, load_harbor_task, pair_name, public_directories, repository
+from .config import ablation_settings, language, load_harbor_task, pair_name, public_directories, repository
 from .file_context import check_snapshot
 from .mapping import map_tests
 from .public_test_analysis import analyze_tests
@@ -35,6 +35,7 @@ class Localization:
         self.source, self.target = language(data["source_lang"]), language(data["target_lang"])
         self.pair = pair_name(self.source + "_to_" + self.target)
         self.graph = CodeGraph(self.config["codegraph"])
+        self._ablation = ablation_settings(self.config)
         self._embedding_model = None
         self._current_project = None
 
@@ -79,7 +80,12 @@ class Localization:
         batches: dict[int | str, list[dict]],
     ) -> dict[int, list[dict]]:
         """Return deduplicated, LLM-verified source symbol keys per batch."""
-        return map_tests(self, self._project(repository_name), batches)
+        return map_tests(
+            self,
+            self._project(repository_name),
+            batches,
+            use_source_test_bridge=not self._ablation["disable_source_test_bridge"],
+        )
 
     @request_scope
     def plan_tests(
@@ -91,6 +97,31 @@ class Localization:
         if pair_name(translation_pair) != self.pair:
             raise ValueError("Requested translation pair does not match this Localization instance")
         return plan_tests(self._test_analysis(self._project(repository_name, fresh=True)), self.graph)
+
+    @request_scope
+    def single_batch_tests(
+        self,
+        translation_pair: str,
+        repository_name: str,
+    ) -> dict[int, list[dict]]:
+        """Return all public test cases as one batch for batching ablation."""
+        if pair_name(translation_pair) != self.pair:
+            raise ValueError("Requested translation pair does not match this Localization instance")
+        analysis = self._test_analysis(self._project(repository_name, fresh=True))
+        check_snapshot(analysis["snapshot"])
+        return {1: [dict(row["case"]) for row in analysis["cases"]]}
+
+    @request_scope
+    def iter_original_tests(
+        self,
+        batches: dict[int | str, list[dict]],
+        test_directories: str | Path | Iterable[str | Path],
+        *,
+        output_dir: Path,
+    ) -> Iterator[tuple[int, list[str]]]:
+        """Yield original public-test files untouched for single-batch ablation."""
+        analysis = self._assembly_analysis(test_directories)
+        return materialize_original_tests(batches, analysis, output_dir=output_dir)
 
     @request_scope
     def assemble_tests(

@@ -1402,13 +1402,13 @@ def test_unified_monotonic_repair_round_across_compile_and_runtime_failure(tmp_p
     assert list(out_dir.rglob("translation_repair_002_request.json"))
 
 
-def test_source_blocks_raises_when_exceeding_max_chars_budget(tmp_path):
-    """Raise explicitly when source context exceeds the character budget."""
+def test_source_blocks_merges_and_sorts_without_character_cap(tmp_path):
+    """Return all requested source blocks sorted by path without enforcing a local character cap."""
     src_root = tmp_path / "source"
     src_root.mkdir()
     (src_root / "entry.py").write_text("def entry_fn():\n    return 1\n", encoding="utf-8")
     (src_root / "dep_small.py").write_text("def small_dep():\n    return 2\n", encoding="utf-8")
-    (src_root / "dep_large.py").write_text("def large_dep():\n    return '" + ("x" * 120) + "'\n", encoding="utf-8")
+    (src_root / "dep_large.py").write_text("def large_dep():\n    return '" + ("x" * 70_000) + "'\n", encoding="utf-8")
 
     ranges = {
         "entry_units": [{"filePath": "entry.py", "name": "entry_fn", "startLine": 1, "endLine": 2}],
@@ -1420,11 +1420,9 @@ def test_source_blocks_raises_when_exceeding_max_chars_budget(tmp_path):
             "external": [],
         },
     }
-    with pytest.raises(ValueError, match="character budget"):
-        translate_batch.source_blocks(src_root, ranges, "Python", max_chars=70)
-
-    blocks = translate_batch.source_blocks(src_root, ranges, "Python", max_chars=500)
+    blocks = translate_batch.source_blocks(src_root, ranges, "Python")
     assert [block["filePath"] for block in blocks] == ["dep_large.py", "dep_small.py", "entry.py"]
+    assert len(blocks[0]["source"]) > 70_000
 
 
 def test_validated_files_rejects_invalid_unknown_and_duplicate_implemented_items(tmp_path):
@@ -2064,3 +2062,218 @@ def test_run_repository_writes_unified_run_log_and_metrics(tmp_path, monkeypatch
     )
     assert all_summary["metrics"]["total_tokens"] == 0  # skipped existing workspace
     assert all_summary["skipped"] == 1
+
+
+def test_ablation_settings_validation():
+    """Validate defaults, types, unknown keys, and mutually exclusive ablation switches."""
+    from localization.config import ablation_settings
+
+    assert ablation_settings({}) == {
+        "disable_batching": False,
+        "disable_localization": False,
+        "disable_source_test_bridge": False,
+    }
+    assert ablation_settings({"ablation": {"disable_batching": True}}) == {
+        "disable_batching": True,
+        "disable_localization": False,
+        "disable_source_test_bridge": False,
+    }
+    with pytest.raises(ValueError, match="mapping"):
+        ablation_settings({"ablation": True})
+    with pytest.raises(ValueError, match="Unknown ablation"):
+        ablation_settings({"ablation": {"unknown_switch": True}})
+    with pytest.raises(ValueError, match="boolean"):
+        ablation_settings({"ablation": {"disable_batching": 1}})
+    with pytest.raises(ValueError, match="cannot both be true"):
+        ablation_settings({"ablation": {"disable_localization": True, "disable_source_test_bridge": True}})
+
+
+def test_run_repository_ablation_disable_batching(tmp_path, monkeypatch):
+    """A1 skips plan_tests and iter_assembled_tests and runs original public tests as one batch."""
+    from localization.config import public_directories
+    from localization.public_test_analysis import analyze_tests
+
+    settings, api, key = _single_batch_fixture(tmp_path / "a1_repo")
+    settings = {**settings, "ablation": {"disable_batching": True}}
+
+    orig_target = Path(settings["dataset"]["path"]) / "Java_to_Python/demo/environment/target_project"
+    orig_test = orig_target / "public_tests/test_calc.py"
+    orig_test.write_text(
+        "from calc import add\ndef test_first(): assert add(1, 2) == 3\ndef test_second(): assert add(0, 0) == 0\n",
+        encoding="utf-8",
+    )
+
+    api.plan_tests = lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("plan_tests must not run"))
+    api.iter_assembled_tests = lambda *args, **kwargs: (_ for _ in ()).throw(
+        AssertionError("iter_assembled_tests must not run")
+    )
+    api.single_batch_tests = lambda pair, repo: {
+        1: [
+            {"filePath": "public_tests/test_calc.py", "name": "test_first", "startLine": 2},
+            {"filePath": "public_tests/test_calc.py", "name": "test_second", "startLine": 3},
+        ]
+    }
+
+    def fake_original_tests(batches, test_dirs, *, output_dir):
+        from localization.assembly import materialize_original_tests
+        from localization.codegraph import CodeGraph
+
+        graph = CodeGraph(settings["codegraph"])
+        analysis = analyze_tests(public_directories(Path(test_dirs[0]).parent), "Python", graph)
+        return materialize_original_tests(batches, analysis, output_dir=output_dir)
+
+    api.iter_original_tests = fake_original_tests
+    monkeypatch.setattr(main, "Localization", lambda cfg, **_: api)
+    monkeypatch.setattr(main, "load_model_settings", lambda: {"model": "test-model"})
+    monkeypatch.setattr(main, "prepare_target_test_config", lambda *args, **kwargs: {"pytest.ini": ""})
+    monkeypatch.setattr(
+        main,
+        "translate_batch",
+        lambda batch, candidate, *args: (
+            (candidate / "calc.py").write_text("def add(a, b): return a + b\n", encoding="utf-8"),
+            {"generated_files": ["calc.py"], "implemented": [key]},
+        )[1],
+    )
+    monkeypatch.setattr(main, "probe_compilation", lambda *args, **kwargs: [])
+    monkeypatch.setattr(main, "run_target_tests", lambda *args, **kwargs: {"passed_cases": [], "passed_instances": 2})
+    monkeypatch.setattr(
+        main,
+        "run_harbor_verifier",
+        lambda *args, **kwargs: {"reward": 1.0, "passed": True, "staged_files": ["calc.py"]},
+    )
+
+    summary = main.run_repository(settings)
+    assert summary["status"] == "passed"
+    assert summary["ablation"]["disable_batching"] is True
+    assert list(summary["batches"]) == [1]
+    round_test = (
+        Path(settings["output_dir"])
+        / "test-model/logs/Java_to_Python/demo/assembly/round_001/target_project/public_tests/test_calc.py"
+    )
+    assert round_test.read_text(encoding="utf-8") == orig_test.read_text(encoding="utf-8")
+
+
+def test_run_repository_ablation_disable_localization(tmp_path, monkeypatch):
+    """A2 skips map_tests and extract_source, feeds full business source only, and accepts empty implemented."""
+    settings, api, _key = _single_batch_fixture(tmp_path / "a2_repo")
+    settings = {**settings, "ablation": {"disable_localization": True}}
+
+    src_dir = Path(settings["dataset"]["path"]) / "Java_to_Python/demo/environment/source_project"
+    (src_dir / "src/main/java").mkdir(parents=True, exist_ok=True)
+    (src_dir / "src/test/java").mkdir(parents=True, exist_ok=True)
+    (src_dir / "src/main/java/Helper.java").write_text(
+        "class Helper { int twice(int x) { return x * 2; } }\n", encoding="utf-8"
+    )
+    (src_dir / "src/test/java/CalcTest.java").write_text("class CalcTest {}\n", encoding="utf-8")
+    (src_dir / "HelperTest.java").write_text("class HelperTest {}\n", encoding="utf-8")
+
+    api.map_tests = lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("map_tests must not run"))
+    api.extract_source = lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("extract_source must not run"))
+
+    seen_contexts = []
+
+    def fake_call_model(messages):
+        seen_contexts.append(json.loads(messages[1]["content"]))
+        return {
+            "content": json.dumps(
+                {
+                    "create_files": {"calc.py": "def add(a, b): return a + b\n"},
+                    "edits": [],
+                    "implemented": [],
+                }
+            ),
+            "finish_reason": "stop",
+        }
+
+    monkeypatch.setattr(main, "Localization", lambda cfg, **_: api)
+    monkeypatch.setattr(main, "load_model_settings", lambda: {"model": "test-model"})
+    monkeypatch.setattr(main, "prepare_target_test_config", lambda *args, **kwargs: {"pytest.ini": ""})
+    monkeypatch.setattr(translate_batch, "_call_model", fake_call_model)
+    monkeypatch.setattr(main, "probe_compilation", lambda *args, **kwargs: [])
+    monkeypatch.setattr(main, "run_target_tests", lambda *args, **kwargs: {"passed_cases": [], "passed_instances": 1})
+    monkeypatch.setattr(
+        main,
+        "run_harbor_verifier",
+        lambda *args, **kwargs: {"reward": 1.0, "passed": True, "staged_files": ["calc.py"]},
+    )
+
+    summary = main.run_repository(settings)
+    assert summary["status"] == "passed"
+    assert summary["ablation"]["disable_localization"] is True
+    assert len(seen_contexts) == 1
+    ctx = seen_contexts[0]
+    assert ctx["source_entries"] == []
+    block_paths = [block["filePath"] for block in ctx["source_blocks"]]
+    assert "src/main/java/Helper.java" in block_paths
+    assert "src/test/java/CalcTest.java" not in block_paths
+    assert "HelperTest.java" not in block_paths
+    mapping_log = json.loads(
+        (Path(settings["output_dir"]) / "test-model/logs/Java_to_Python/demo/batch_001/mapping.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert mapping_log["ablation"] == "disable_localization"
+
+
+def test_map_tests_ablation_disable_source_test_bridge(tmp_path, monkeypatch):
+    """A3 skips source-test call-graph traversal and verifies direct business-function candidates only."""
+    from test_mapping import ExampleEncoder
+
+    from localization import Localization, mapping
+
+    repo = tmp_path / "dataset/Java_to_Python/sample"
+    src_root = repo / "environment/source_project"
+    tgt_root = repo / "environment/target_project"
+    (src_root / "src/main/java").mkdir(parents=True)
+    (src_root / "src/test/java").mkdir(parents=True)
+    (tgt_root / "public_tests").mkdir(parents=True)
+    (repo / "task.toml").write_text(
+        'version = "1.0"\n\n[metadata]\n'
+        'project = "sample"\ntask_name = "sample"\n'
+        'translation_pair = "Java_to_Python"\n'
+        'source_language = "Java"\ntarget_language = "Python"\n'
+        'base_image = "repo-trans-base-python:latest"\n'
+        "has_public_tests = true\n",
+        encoding="utf-8",
+    )
+    (src_root / "src/main/java/Calc.java").write_text(
+        "class Calc { int add(int a, int b) { return a + b; } }\n", encoding="utf-8"
+    )
+    (src_root / "src/test/java/CalcTest.java").write_text(
+        "import org.junit.Test;\nclass CalcTest { @Test void adds() { new Calc().add(1, 2); } }\n", encoding="utf-8"
+    )
+    (tgt_root / "public_tests/test_calc.py").write_text("def test_add(): assert add(1, 2) == 3\n", encoding="utf-8")
+
+    cfg = {
+        "dataset": {"path": str(tmp_path / "dataset"), "source_lang": "Java", "target_lang": "Python"},
+        "codegraph": {"base_url": "http://127.0.0.1:3000", "timeout_seconds": 30},
+        "mapping": {"model_path": str(tmp_path)},
+        "ablation": {"disable_source_test_bridge": True},
+    }
+    service = Localization(cfg)
+    service._embedding_model = ExampleEncoder()
+
+    monkeypatch.setattr(
+        mapping,
+        "source_business_calls",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("source_business_calls must not run")),
+    )
+    monkeypatch.setattr(
+        mapping,
+        "verify_source_tests",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("verify_source_tests must not run")),
+    )
+    seen_candidates = []
+
+    def fake_verify(ref, context, candidates, records, source_language, target_language, evidence):
+        seen_candidates.extend(candidates)
+        assert evidence == []
+        return candidates[:1]
+
+    monkeypatch.setattr(mapping, "verify_candidates", fake_verify)
+    result = service.map_tests(
+        "sample", {1: [{"filePath": "public_tests/test_calc.py", "name": "test_add", "startLine": 1}]}
+    )
+    assert [row["name"] for row in seen_candidates] == ["add"]
+    assert all("Test" not in row["filePath"] for row in seen_candidates)
+    assert [row["name"] for row in result[1]] == ["add"]

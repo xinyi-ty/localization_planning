@@ -219,6 +219,10 @@ mapping:
   document_prompt: "Candidate code snippet:
 "
   max_length: 4096
+ablation:
+  disable_batching: false
+  disable_localization: false
+  disable_source_test_bridge: false
 ```
 
 `.env`:
@@ -254,7 +258,6 @@ Runtime paths, service URLs, and LLM sampling parameters (`LLM_TEMPERATURE`, `LL
 | Test Mapping | `DIRECT_BUSINESS_LIMIT` | `5` | `localization/mapping_retrieval.py` | Top-K source business functions retrieved when source-test traversal yields no candidates |
 | Test Mapping | `EVIDENCE_LINE_LIMIT` | `3` | `localization/mapping_review.py` | Maximum direct-call evidence lines per candidate during second-stage reconfirmation |
 | LLM Protocol | `DEFAULT_FEEDBACK_RETRIES` | `2` | `localization/llm.py` | Maximum format/contract feedback retries per LLM call |
-| Translation | `MAX_SOURCE_CONTEXT_CHARS` | `60_000` | `translation/batch_contracts.py` | Hard character budget for extracted source-code blocks per batch |
 | Translation | `MAX_RESOURCE_TEXT_BYTES` | `16_384` | `translation/batch_contracts.py` | Maximum byte size for non-source UTF-8 test resource files included in batch context |
 | Verification | `MAX_REPAIR_ROUNDS` | `2` | `translation/main.py` | Maximum compile/runtime diagnostic repair rounds per batch |
 | Verification | `MAX_DIAGNOSTICS` / `CONTEXT_RADIUS` / `MAX_CONTEXT_SNIPPETS` | `40` / `2` / `10` | `translation/diagnostics.py` | Cap on extracted diagnostic lines, `line±2` snippet radius, and attached source snippets |
@@ -274,6 +277,8 @@ CUDA_VISIBLE_DEVICES="" .venv/bin/python -m translation.main
 # Override config path or language pair via CLI flags
 CUDA_VISIBLE_DEVICES="" .venv/bin/python -m translation.main   --config default.yaml --source_lang Python --target_lang Rust
 ```
+
+Optional `ablation` switches (`disable_batching`, `disable_localization`, `disable_source_test_bridge`) default to `false` and disable batching/assembly (A1), mapping/slicing (A2), or the source-test call-graph bridge (A3) respectively.
 
 Set `dataset.all_pairs: true` to serially run all supported translation pairs under `dataset.path` (ignoring `source_lang`, `target_lang`, `all_projects`, and `projects`) and write an aggregate report to `results/<LLM_MODEL>/logs/all_pairs_summary.json`. Passing `--source_lang` and `--target_lang` overrides `all_pairs` to run only that pair.
 
